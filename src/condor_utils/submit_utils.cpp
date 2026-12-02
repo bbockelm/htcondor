@@ -2876,6 +2876,35 @@ int SubmitHash::ProcessJobsetAttributes()
 	return 0;
 }
 
+// A grid type that names its own GAHP (grid_resource = <type> [<args>],
+// run by the GAHP that <type>_GAHP names), as the gridmanager reads it.
+static bool is_gahp_gridtype(const std::string & type) {
+	if (type.empty() || !isalpha((unsigned char)type[0])) {
+		return false;
+	}
+	// Types with job classes of their own, types HTCondor no longer
+	// supports, the blahp's types, and GAHPs that do not speak the blahp's
+	// protocol. The gridmanager's IsGahpGridType() keeps the same list.
+	static const char * const reserved[] = {
+		"condor", "arc", "ec2", "gce", "azure",
+		"gt2", "gt5", "globus", "cream", "nordugrid", "unicore", "boinc",
+		"remote", "annex",
+		"blah", "batch", "pbs", "lsf", "nqs", "sge", "naregi" };
+	for (const char * r : reserved) {
+		if (strcasecmp(type.c_str(), r) == 0) {
+			return false;
+		}
+	}
+	for (char c : type) {
+		if (!isalnum((unsigned char)c) && c != '_') {
+			return false;
+		}
+	}
+	std::string knob = type + "_GAHP";
+	auto_free_ptr gahp(param(knob.c_str()));
+	return gahp && *gahp;
+}
+
 // check to see if the grid type is one of the allowed ones,
 // and also canonicalize it if needed
 static bool validate_gridtype(const std::string & JobGridType) {
@@ -2910,7 +2939,7 @@ static bool validate_gridtype(const std::string & JobGridType) {
 		return true;
 	}
 
-	return false;
+	return is_gahp_gridtype(JobGridType);
 }
 
 // the grid type is the first token of the grid resource.
@@ -3100,8 +3129,9 @@ int SubmitHash::SetGridParams()
 		AssignJobExpr(ATTR_BATCH_WHOLE_NODES, tmp);
 	}
 
-	// blahp jobs don't get default request resource values from config.
-	if (gridType == "batch") {
+	// blahp jobs, and jobs for other blahp-protocol GAHPs, don't get default
+	// request resource values from config.
+	if (gridType == "batch" || is_gahp_gridtype(JobGridType)) {
 		UseDefaultResourceParams = false;
 	}
 
@@ -4807,9 +4837,12 @@ int SubmitHash::SetUniverse()
 		}
 
 		if ( ! valid_grid_type) {
+			std::string knob = JobGridType + "_GAHP";
+			upper_case(knob);
 			push_error(stderr, "Invalid value '%s' for grid type\n"
-				"Must be one of: condor, batch, arc, ec2, gce, or azure\n",
-				JobGridType.c_str());
+				"Must be one of: condor, batch, arc, ec2, gce, or azure,\n"
+				"or a type whose GAHP is configured (%s)\n",
+				JobGridType.c_str(), knob.c_str());
 			ABORT_AND_RETURN(1);
 		}
 

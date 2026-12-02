@@ -41,7 +41,8 @@ std::string & INFNBatchResource::HashName( const char * batch_type,
 
 INFNBatchResource* INFNBatchResource::FindOrCreateResource(const char * batch_type, 
 	const char * resource_name,
-	const char * gahp_args )
+	const char * gahp_args,
+	bool gahp_is_remote )
 {
 	INFNBatchResource *resource = NULL;
 
@@ -55,7 +56,8 @@ INFNBatchResource* INFNBatchResource::FindOrCreateResource(const char * batch_ty
 	std::string &key = HashName( batch_type, gahp_args );
 	auto itr = ResourcesByName.find( key );
 	if ( itr == ResourcesByName.end() ) {
-		resource = new INFNBatchResource( batch_type, resource_name, gahp_args );
+		resource = new INFNBatchResource( batch_type, resource_name, gahp_args,
+		                                  gahp_is_remote );
 		ASSERT(resource);
 		resource->Reconfig();
 		ResourcesByName[key] = resource;
@@ -69,7 +71,7 @@ INFNBatchResource* INFNBatchResource::FindOrCreateResource(const char * batch_ty
 
 
 INFNBatchResource::INFNBatchResource( const char *batch_type, 
-	const char *resource_name, const char *gahp_args )
+	const char *resource_name, const char *gahp_args, bool gahp_is_remote )
 	: BaseResource( resource_name ),
 	  m_xfer_gahp( NULL ),
 	  m_gahpCanRefreshProxy( false ),
@@ -77,7 +79,7 @@ INFNBatchResource::INFNBatchResource( const char *batch_type,
 {
 	m_batchType = batch_type;
 	m_gahpArgs = gahp_args;
-	m_gahpIsRemote = false;
+	m_gahpIsRemote = gahp_is_remote;
 
 	m_remoteHostname = resource_name;
 	size_t pos = m_remoteHostname.find( '@' );
@@ -90,7 +92,6 @@ INFNBatchResource::INFNBatchResource( const char *batch_type,
 	std::string gahp_name = batch_type;
 	if ( *gahp_args ) {
 		formatstr_cat( gahp_name, "/%s", gahp_args );
-		m_gahpIsRemote = true;
 	}
 
 	gahp = new GahpClient( gahp_name.c_str() );

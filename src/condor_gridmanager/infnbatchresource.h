@@ -39,16 +39,21 @@ public:
 	static std::string & HashName( const char * batch_type,
 	                             const char * gahp_args );
 
+	// gahp_is_remote: gahp_args name a remote GAHP (user@host and
+	// options), reached through REMOTE_GAHP; otherwise they are the
+	// arguments of a local GAHP.
 	static INFNBatchResource* FindOrCreateResource( const char * batch_type, 
 	                                                const char * resource_name,
-	                                                const char * gahp_args );
+	                                                const char * gahp_args,
+	                                                bool gahp_is_remote );
 
 	GahpClient *gahp;
 	GahpClient *m_xfer_gahp;
 
 	INFNBatchResource( const char * batch_type,
 	                   const char * resource_name,
-	                   const char * gahp_args );
+	                   const char * gahp_args,
+	                   bool gahp_is_remote );
 
 	~INFNBatchResource();
 
