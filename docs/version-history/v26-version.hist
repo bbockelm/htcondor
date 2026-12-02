@@ -1,5 +1,11 @@
 *** 26.3.0 features
 
+- A grid universe job can name a grid type that HTCondor does not know
+  itself, run by a separate GAHP that speaks the blahp's protocol:
+  ``grid_resource = <type> [<arguments>]`` runs the program that
+  :macro:`<type>_GAHP` names, with the arguments on its command line.
+  :jira:`XXXX`
+
 - Removed support for the SGE (Sun/Oracle Grid Engine) batch system from
   the **batch** grid :subcom:`universe` and :tool:`condor_remote_cluster`.
   The ``sge`` grid type and ``batch sge`` grid resource are no longer

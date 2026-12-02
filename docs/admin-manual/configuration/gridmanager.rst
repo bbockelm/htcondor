@@ -217,6 +217,15 @@ These macros affect the *condor_gridmanager*.
     used for Slurm, PBS, LSF, and similar batch systems. The default
     location is ``$(BIN)``/blahpd.
 
+:macro-def:`<type>_GAHP`
+    The complete path and file name of a GAHP that speaks the blahp's
+    protocol, for jobs with ``grid_resource = <type> [<arguments>]``; the
+    *condor_gridmanager* passes the arguments to it. The grid type is
+    case-insensitive. For example, ``TAPIS_GAHP`` serves
+    ``grid_resource = tapis ...``. With ``grid_resource = batch <type>``,
+    this GAHP is used instead of :macro:`BATCH_GAHP`. There is no
+    default.
+
 :macro-def:`ARC_GAHP`
     The complete path and file name of the ARC GAHP executable.
     The default value is ``$(SBIN)``/arc_gahp.

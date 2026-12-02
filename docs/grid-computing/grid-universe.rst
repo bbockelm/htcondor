@@ -544,6 +544,36 @@ destination.
     grid_resource = batch sfapi
 
 
+Grid Types Run by Other GAHPs
+-----------------------------
+
+:index:`GAHP grid types`
+
+A grid type that HTCondor does not know itself can be run by a separate
+GAHP that speaks the blahp's protocol. For example, with
+
+.. code-block:: condor-submit
+
+    grid_resource = tapis https://tacc.tapis.io stampede3
+
+the *condor_gridmanager* runs the program that the configuration
+parameter ``TAPIS_GAHP`` names (see :macro:`<type>_GAHP`), with the
+remaining words of :subcom:`grid_resource[and other GAHPs]`, here
+``https://tacc.tapis.io stampede3``, as its command-line arguments. Jobs
+whose :subcom:`grid_resource` differ get separate GAHP processes.
+
+Such a job is otherwise handled like a **batch** job on a local batch
+system: the ``batch_*`` submit commands apply, and the GAHP moves the
+job's files. :tool:`condor_submit` accepts the grid type only if the
+configuration defines its GAHP, and the *condor_gridmanager* puts a job
+whose type has none on hold. The type is letters, digits and
+underscores, starting with a letter, and is not the name of another grid
+type or of a batch system the blahp supports.
+
+``grid_resource = batch tapis`` also runs ``TAPIS_GAHP``, with no
+arguments; with the **batch** grid type, words after the batch system
+name a remote machine, as described above.
+
 The EC2 Grid Type
 -----------------
 

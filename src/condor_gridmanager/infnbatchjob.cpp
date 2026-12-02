@@ -105,26 +105,78 @@ void INFNBatchJobReconfig()
 	FileTransfer::SetServerShouldBlock( false );
 }
 
+// Batch types whose grid_resource may name a remote GAHP (the words after
+// the type, e.g. "batch slurm user@host").
+static bool IsClassicBatchType( const char *type )
+{
+	static const char * const types[] = {
+		"blah", "batch", "pbs", "lsf", "nqs", "sge", "naregi" };
+	for ( const char *t : types ) {
+		if ( strcasecmp( type, t ) == 0 ) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Grid types that other job classes handle, grid types HTCondor no longer
+// supports, and names of GAHPs that do not speak the blahp's protocol
+// (REMOTE_GAHP, ANNEX_GAHP). condor_submit's is_gahp_gridtype() keeps the
+// same list.
+static bool IsOtherGridType( const std::string &type )
+{
+	static const char * const types[] = {
+		"condor", "arc", "ec2", "gce", "azure",
+		"gt2", "gt5", "globus", "cream", "nordugrid", "unicore", "boinc",
+		"remote", "annex" };
+	for ( const char *t : types ) {
+		if ( strcasecmp( type.c_str(), t ) == 0 ) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// A grid type that names its own GAHP: grid_resource = <type> [<args>]
+// runs the GAHP that <type>_GAHP names, which speaks the blahp's protocol,
+// with <args> as its arguments.
+static bool IsGahpGridType( const std::string &type )
+{
+	if ( type.empty() || !isalpha( (unsigned char)type[0] ) ||
+		 IsOtherGridType( type ) || IsClassicBatchType( type.c_str() ) ) {
+		return false;
+	}
+	for ( char c : type ) {
+		if ( !isalnum( (unsigned char)c ) && c != '_' ) {
+			return false;
+		}
+	}
+	return true;
+}
+
 bool INFNBatchJobAdMatch( const ClassAd *job_ad ) {
 	int universe;
 	std::string resource;
+	if ( !job_ad->LookupInteger( ATTR_JOB_UNIVERSE, universe ) ||
+		 universe != CONDOR_UNIVERSE_GRID ||
+		 !job_ad->LookupString( ATTR_GRID_RESOURCE, resource ) ) {
+		return false;
+	}
 		// CRUFT: grid-type 'blah' is deprecated. Now, the specific batch
 		//   system names should be used (pbs, lsf). Glite are the only
 		//   people who care about the old value. This changed happend in
 		//   Condor 6.7.12.
-	if ( job_ad->LookupInteger( ATTR_JOB_UNIVERSE, universe ) &&
-		 universe == CONDOR_UNIVERSE_GRID &&
-		 job_ad->LookupString( ATTR_GRID_RESOURCE, resource ) &&
-		 ( strncasecmp( resource.c_str(), "blah", 4 ) == 0 ||
-		   strncasecmp( resource.c_str(), "batch", 5 ) == 0 ||
-		   strncasecmp( resource.c_str(), "pbs", 3 ) == 0 ||
-		   strncasecmp( resource.c_str(), "lsf", 3 ) == 0 ||
-		   strncasecmp( resource.c_str(), "nqs", 3 ) == 0 ||
-		   strncasecmp( resource.c_str(), "naregi", 6 ) == 0 ) ) {
-
+	if ( strncasecmp( resource.c_str(), "blah", 4 ) == 0 ||
+		 strncasecmp( resource.c_str(), "batch", 5 ) == 0 ||
+		 strncasecmp( resource.c_str(), "pbs", 3 ) == 0 ||
+		 strncasecmp( resource.c_str(), "lsf", 3 ) == 0 ||
+		 strncasecmp( resource.c_str(), "nqs", 3 ) == 0 ||
+		 strncasecmp( resource.c_str(), "naregi", 6 ) == 0 ) {
 		return true;
 	}
-	return false;
+		// Any other type with no job class of its own. If <type>_GAHP is
+		// not set, the job is held saying so.
+	return IsGahpGridType( resource.substr( 0, resource.find( ' ' ) ) );
 }
 
 BaseJob *INFNBatchJobCreate( ClassAd *jobad )
@@ -145,6 +197,7 @@ INFNBatchJob::INFNBatchJob( ClassAd *classad )
 	char *gahp_path = NULL;
 	ArgList gahp_args;
 	std::string args_str;
+	bool own_gahp = false; // grid_resource = <type> [<args>], run by <type>_GAHP
 
 	gahpAd = NULL;
 	gmState = GM_INIT;
@@ -192,6 +245,8 @@ INFNBatchJob::INFNBatchJob( ClassAd *classad )
 		token = GetNextToken( " ", false );
 		if ( token && !strcmp( "batch", token ) ) {
 			token = GetNextToken( " ", false );
+		} else if ( token && IsGahpGridType( token ) ) {
+			own_gahp = true;
 		}
 		if ( token ) {
 			batchType = strdup( token );
@@ -234,7 +289,19 @@ INFNBatchJob::INFNBatchJob( ClassAd *classad )
 
 	strlwr( batchType );
 
-	if ( gahp_args.Count() > 0 ) {
+	if ( own_gahp ) {
+			// The words after the type are the GAHP's arguments, and
+			// there is no fallback to BATCH_GAHP: the blahp does not know
+			// this type.
+		formatstr( buff, "%s_GAHP", batchType );
+		upper_case( buff );
+		gahp_path = param( buff.c_str() );
+		if ( gahp_path == NULL ) {
+			formatstr( error_string, "%s not defined", buff.c_str() );
+			goto error_exit;
+		}
+		gahp_args.GetArgsStringV2Raw( args_str );
+	} else if ( gahp_args.Count() > 0 ) {
 		gahp_path = param( "REMOTE_GAHP" );
 		if ( gahp_path == NULL ) {
 			formatstr( error_string, "REMOTE_GAHP not defined" );
@@ -260,7 +327,11 @@ INFNBatchJob::INFNBatchJob( ClassAd *classad )
 	}
 
 	buff = batchType;
-	if ( gahp_args.Count() > 0 ) {
+	if ( own_gahp ) {
+		if ( gahp_args.Count() > 0 ) {
+			formatstr_cat( buff, "/%s", args_str.c_str() );
+		}
+	} else if ( gahp_args.Count() > 0 ) {
 		formatstr_cat( buff, "/%s", args_str.c_str() );
 		gahp_args.AppendArg( "blahpd" );
 	}
@@ -271,7 +342,7 @@ INFNBatchJob::INFNBatchJob( ClassAd *classad )
 	gahp->setMode( GahpClient::normal );
 	gahp->setTimeout( gahpCallTimeout );
 
-	if ( gahp_args.Count() > 0 ) {
+	if ( !own_gahp && gahp_args.Count() > 0 ) {
 		gahp_path = param( "REMOTE_GAHP" );
 		if ( gahp_path == NULL ) {
 			formatstr( error_string, "REMOTE_GAHP not defined" );
@@ -293,7 +364,8 @@ INFNBatchJob::INFNBatchJob( ClassAd *classad )
 	}
 
 	myResource = INFNBatchResource::FindOrCreateResource( batchType,
-		gahp_args.GetArg(0), args_str.c_str() );
+		own_gahp ? batchType : gahp_args.GetArg(0), args_str.c_str(),
+		!own_gahp && gahp_args.Count() > 0 );
 	myResource->RegisterJob( this );
 	if ( remoteJobId ) {
 		myResource->AlreadySubmitted( this );
