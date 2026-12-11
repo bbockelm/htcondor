@@ -2,243 +2,187 @@
 
 # An OCU can say which other users' jobs may borrow it while it is idle.
 #
-# An idle OCU claim can be lent out.  Before, the rule was fixed: any job that
+# An idle OCU claim can be lent out.  The rule used to be fixed: any job that
 # set OCUWilling could take it.  OCUBorrowerStart on the OCU request lets the
-# OCU's owner say more than that -- it is evaluated by the schedd against the
+# OCU's owner say more than that.  It is evaluated by the schedd against the
 # same SLOT/OWNER/JOB scopes as START_VANILLA_UNIVERSE.
 #
 # Absent, the default is OCU_BORROWER_START_DEFAULT, and absent that,
-# JOB.OCUWilling =?= true, which is what the code did unconditionally before,
-# so an OCU that says nothing behaves as it always has.
+# JOB.OCUWilling =?= true -- which is what the code did unconditionally
+# before, so an OCU that says nothing behaves as it always has.
 #
-# The OCU here will lend its claim only to a job that volunteers AND carries
-# BorrowMe.  The pool has two CPUs, one running a seed job and one held by the
-# claim, so a borrower that runs can only be running on the claim.
+# The scenario follows test_ocu_borrowing: alice owns one 1-cpu OCU on a
+# 4-cpu machine and has a terrible priority factor, and bob fills the other
+# three cpus, so a borrower can only run by borrowing alice's OCU.  bob then
+# volunteers twice, once without BorrowMe and once with.
 #
-#   refused   OCUWilling, no BorrowMe -- stays idle
-#   admitted  OCUWilling and BorrowMe -- runs, on the claim's slot
+# Parametrized on whether the OCU sets an expression:
+#
+#   custom    OCUBorrowerStart demands BorrowMe as well as OCUWilling, so
+#             the plain volunteer must stay idle.
+#   default   the OCU says nothing, so the plain volunteer must borrow, the
+#             way OCUs behaved before the expression existed.
+#
+# It is the same job either way, so the expression is the only thing that
+# differs between a volunteer that borrows and one that does not.
+#
+# The borrower has to be a different user from the OCU's owner.  A job of the
+# owner's is not a borrower at all: it takes the owner branch of
+# FindRunnableJob and needs OCUWanted.
 
 import logging
-import time
-import getpass
 
-import htcondor2 as htcondor
 import classad2 as classad
 
 from ornithology import *
 
+from ocu_helpers import *
+
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
+
+# What the "custom" OCU asks of a borrower: volunteered AND carrying BorrowMe.
+BORROWER_START = "JOB.OCUWilling =?= true && JOB.BorrowMe =?= true"
 
 # Long enough for many negotiation cycles at NEGOTIATOR_INTERVAL = 2.
 WATCH = 45
 
-CLAIM_CONSTRAINT = 'State == "Claimed" && Activity == "Idle"'
-
-SLOT_PROJECTION = ["Name", "State", "Activity", "Cpus", "RemoteUser", "OCU"]
-
-
-def slots(condor, constraint="true"):
-    return condor.direct_status(
-        htcondor.DaemonTypes.Startd,
-        htcondor.AdTypes.Startd,
-        constraint=constraint,
-        projection=SLOT_PROJECTION,
-    )
-
-
-def slot_table(condor):
-    return "\n".join(
-        "    {:<30} {:>9}/{:<6} cpus={} remote_user={} ocu={}".format(
-            ad["Name"],
-            ad.get("State", "?"),
-            ad.get("Activity", "?"),
-            ad.get("Cpus", "?"),
-            ad["RemoteUser"] if "RemoteUser" in ad else "<none>",
-            ad["OCU"] if "OCU" in ad else "<absent>",
-        )
-        for ad in sorted(slots(condor), key=lambda a: a["Name"])
-    )
-
-
-def poll_until(predicate, timeout, interval=2):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        result = predicate()
-        if result:
-            return result
-        time.sleep(interval)
-    return None
-
-
-def ran_on(handle):
-    for ad in handle.query(projection=["JobStatus", "RemoteHost"]):
-        if "RemoteHost" in ad:
-            return ad["RemoteHost"]
-    return None
-
 
 @config(params={"custom": True, "default": False})
-def ocu_sets_expression(request):
-    return request.param
+def sets_expression(request):
+	return request.param
 
 
 @standup
-def condor(test_dir):
-    with Condor(
-        test_dir / "condor",
-        config={
-            "NUM_CPUS": "2",
-            "MEMORY": "4096",
-            "DISK": "4096000",
-            "NEGOTIATOR_CYCLE_DELAY": "2",
-            "NEGOTIATOR_INTERVAL": "2",
-            "OCU_SUPER_USERS": getpass.getuser(),
-        },
-    ) as condor:
-        yield condor
+def condor(test_dir, sets_expression):
+	name = "condor-custom" if sets_expression else "condor-default"
+	with Condor(test_dir / name, config=base_config(DEFAULT_PREEMPTION)) as condor:
+		yield condor
 
 
 @action
-def seed_job(condor, test_dir, path_to_sleep):
-    handle = condor.submit(
-        description={
-            "executable": path_to_sleep,
-            "arguments": "600",
-            "log": (test_dir / "seed.log").as_posix(),
-            "should_transfer_files": False,
-            "Request_Cpus": 1,
-            "Request_Memory": 1,
-            "Request_Disk": 1,
-        },
-        count=1,
-    )
-    assert handle.wait(
-        condition=ClusterState.all_running,
-        fail_condition=ClusterState.any_held,
-        verbose=True,
-        timeout=120,
-    ), "the seed job never started, so the pool is not working"
-    yield handle
-    handle.remove()
+def users(condor, test_dir):
+	return {u: User(condor, test_dir, u) for u in ("alice", "bob")}
 
 
 @action
-def the_claim(condor, seed_job, ocu_sets_expression):
-    """With "custom", an OCU that lends its claim only to volunteers carrying
-    BorrowMe.  With "default", an OCU that says nothing, which must behave as
-    OCUs always have and lend to any volunteer."""
-    schedd = condor.get_local_schedd()
-    request = classad.ClassAd()
-    request["Owner"] = getpass.getuser()
-    request["User"] = getpass.getuser()
-    request["RequestCpus"] = 1
-    request["RequestMemory"] = 1
-    request["RequestDisk"] = 1
-    if ocu_sets_expression:
-        request["OCUBorrowerStart"] = classad.ExprTree(
-            "JOB.OCUWilling =?= true && JOB.BorrowMe =?= true"
-        )
-
-    result = schedd.create_ocu(request)
-    assert result["Result"] == 0, "failed to create OCU: {}".format(
-        result["ErrorString"] if "ErrorString" in result else "unknown"
-    )
-
-    claimed = poll_until(lambda: slots(condor, CLAIM_CONSTRAINT), timeout=120)
-    assert claimed, "the OCU never claimed a slot:\n" + slot_table(condor)
-
-    # The pool must be full, or a borrower could run somewhere else and tell
-    # us nothing about whether it was let onto the claim.
-    for ad in slots(condor, "PartitionableSlot =?= true"):
-        assert ad["Cpus"] == 0, (
-            "the pool still has free CPUs, so this test cannot tell a borrowed "
-            "claim from spare capacity:\n" + slot_table(condor)
-        )
-
-    claim_name = claimed[0]["Name"]
-    logger.debug("OCU claim is holding %s", claim_name)
-
-    yield claim_name
-
-    try:
-        schedd.remove_ocu(int(result["OCUId"]))
-    except Exception:
-        pass
-
-
-def submit_borrower(condor, test_dir, path_to_sleep, name, borrow_me):
-    description = {
-        "executable": path_to_sleep,
-        "arguments": "600",
-        "log": (test_dir / "{}.log".format(name)).as_posix(),
-        "leave_in_queue": True,
-        "should_transfer_files": False,
-        "Request_Cpus": 1,
-        "Request_Memory": 1,
-        "Request_Disk": 1,
-        "+OCUWilling": "true",
-    }
-    if borrow_me:
-        description["+BorrowMe"] = "true"
-    return condor.submit(description=description, count=1)
+def alice_anchor(condor, test_dir, users, path_to_sleep):
+	"""A held job, purely so the schedd has a user record for alice: an OCU
+	hangs off one and cannot be created without it."""
+	return users["alice"].submit(sleep_job(path_to_sleep, test_dir, 1,
+		log_name="alice_anchor.log", extra={"hold": "True"}))
 
 
 @action
-def plain_volunteer(condor, test_dir, path_to_sleep, the_claim):
-    """Volunteers with OCUWilling, but does not carry BorrowMe."""
-    handle = submit_borrower(condor, test_dir, path_to_sleep, "volunteer", False)
-    host = poll_until(lambda: ran_on(handle), timeout=WATCH)
-    logger.debug("plain volunteer after %ss: %s", WATCH, host)
-
-    # Take it away again, so the claim is idle for the next borrower whether
-    # or not this one was let onto it.
-    handle.remove()
-    poll_until(lambda: slots(condor, CLAIM_CONSTRAINT), timeout=60)
-    return host
+def the_ocu(condor, alice_anchor, sets_expression):
+	# A terrible priority factor for the OCU's owner, as in
+	# test_ocu_borrowing: nothing here should depend on alice outranking bob.
+	set_priority_factor(condor, "alice", 1000000)
+	extra = None
+	if sets_expression:
+		extra = {"OCUBorrowerStart": classad.ExprTree(BORROWER_START)}
+	result = create_ocu(condor, "alice", extra=extra)
+	assert result["Result"] == 0, result
+	ocu_id = int(result["OCUId"])
+	wait_ocus_state(condor, [ocu_id], "I")
+	return ocu_id
 
 
 @action
-def admitted(condor, test_dir, path_to_sleep, the_claim, plain_volunteer):
-    """Volunteers and carries BorrowMe.  Submitted after the plain volunteer
-    so that one has already had its chance at the claim."""
-    handle = submit_borrower(condor, test_dir, path_to_sleep, "admitted", True)
-    host = poll_until(lambda: ran_on(handle), timeout=WATCH)
-    logger.debug("admitted borrower after %ss: %s", WATCH, host)
-    yield host
-    handle.remove()
+def ocu_slot_name(condor, the_ocu):
+	return list(wait_ocu_slots(condor, 1).keys())[0]
+
+
+@action
+def bob_fill(condor, test_dir, users, path_to_sleep, ocu_slot_name):
+	"""Fill the three cpus the OCU is not holding, so that a borrower which
+	runs can only be running on the OCU's slot."""
+	cluster = users["bob"].submit(sleep_job(path_to_sleep, test_dir, 3600,
+		log_name="bob_fill.log"), count=3)
+	wait_cluster(condor, cluster, {2}, timeout=120)
+	return cluster
+
+
+def running_ad(condor, cluster, timeout):
+	"""The job's ad once it is running on a slot, or None if it never gets
+	there.  JobStatus goes to 2 when the shadow is spawned; RemoteHost and
+	the machine attrs follow once the job is activated on the slot."""
+	try:
+		ads = wait_for(lambda: [ad for ad in job_ads(condor, cluster)
+				if ad["JobStatus"] == 2 and ad.get("RemoteHost")],
+			timeout=timeout, what=f"cluster {cluster} running")
+	except AssertionError:
+		return None
+	return ads[0]
+
+
+def wait_claim_idle(condor, slot_name, timeout=90):
+	"""Wait for the OCU's claim to be idle again, so that the next volunteer
+	has something to borrow."""
+	def check():
+		slots = ocu_slots(condor)
+		ad = slots.get(slot_name)
+		return slots if ad is not None and ad.get("Activity") == "Idle" else None
+	return wait_for(check, timeout=timeout,
+		what=f"{slot_name} holding an idle OCU claim again")
+
+
+@action
+def plain_volunteer(condor, test_dir, users, path_to_sleep, bob_fill, ocu_slot_name):
+	"""bob volunteers with OCUWilling, carrying no BorrowMe."""
+	cluster = users["bob"].submit(sleep_job(path_to_sleep, test_dir, 3600,
+		log_name="bob_plain_volunteer.log", extra={"+OCUWilling": "true"}))
+	ad = running_ad(condor, cluster, WATCH)
+	logger.info("plain volunteer: %s",
+		f"ran on {ran_on(ad)}" if ad else f"never ran in {WATCH}s")
+
+	# Take it away again, so the claim is idle for the next volunteer whether
+	# or not this one was let onto it.
+	rv = users["bob"].run(["condor_rm", str(cluster)])
+	assert rv.returncode == 0, f"condor_rm failed: {rv.stdout} {rv.stderr}"
+	wait_claim_idle(condor, ocu_slot_name)
+	return ad
+
+
+@action
+def borrowme_volunteer(condor, test_dir, users, path_to_sleep, plain_volunteer,
+		ocu_slot_name):
+	"""bob volunteers again, this time carrying BorrowMe.  Both the custom
+	expression and the default admit this one."""
+	cluster = users["bob"].submit(sleep_job(path_to_sleep, test_dir, 3600,
+		log_name="bob_borrowme_volunteer.log",
+		extra={"+OCUWilling": "true", "+BorrowMe": "true"}))
+	ad = running_ad(condor, cluster, WATCH)
+	logger.info("BorrowMe volunteer: %s",
+		f"ran on {ran_on(ad)}" if ad else f"never ran in {WATCH}s")
+	return ad
 
 
 class TestOCUBorrowerStart:
-    def test_plain_volunteer_obeys_the_expression(
-        self, condor, plain_volunteer, the_claim, ocu_sets_expression
-    ):
-        """OCUWilling alone is enough for an OCU that asked for nothing more,
-        and not enough for one that did.  The same job either way, so the
-        expression is the only thing deciding."""
-        if ocu_sets_expression:
-            assert plain_volunteer is None, (
-                "a volunteer the OCU's borrower expression refuses ran anyway, "
-                "on {} (the claim is holding {}):\n{}".format(
-                    plain_volunteer, the_claim, slot_table(condor)
-                )
-            )
-        else:
-            assert plain_volunteer == the_claim, (
-                "an OCU that set no borrower expression refused a plain "
-                "OCUWilling volunteer, which is how OCUs behaved before the "
-                "expression existed; it ran on {} rather than the claim's slot "
-                "{}:\n{}".format(plain_volunteer, the_claim, slot_table(condor))
-            )
+	def test_plain_volunteer_obeys_the_expression(self, plain_volunteer,
+			ocu_slot_name, sets_expression):
+		"""OCUWilling alone is enough for an OCU that asked nothing more, and
+		not enough for one that asked for BorrowMe.  The same job either way,
+		so the expression is the only thing deciding."""
+		if sets_expression:
+			assert plain_volunteer is None, (
+				"a volunteer the OCU's borrower expression refuses ran anyway, "
+				f"on {ran_on(plain_volunteer)}; the expression was "
+				f"{BORROWER_START!r}: {plain_volunteer}")
+		else:
+			assert plain_volunteer is not None, (
+				"an OCU that set no borrower expression refused a plain "
+				"OCUWilling volunteer, which is how OCUs behaved before the "
+				f"expression existed; it never ran in {WATCH}s")
+			assert ran_on(plain_volunteer) == ocu_slot_name, plain_volunteer
+			assert plain_volunteer.get("MachineAttrOCU0") is True, plain_volunteer
 
-    def test_borrowme_volunteer_runs_on_the_claim(
-        self, condor, admitted, the_claim
-    ):
-        """A job both expressions admit runs on the claim's own slot, which is
-        the only place it could be running, the pool being full."""
-        assert admitted == the_claim, (
-            "expected the admitted borrower to run on the claim's slot {}, "
-            "but it ran on {}:\n{}".format(
-                the_claim, admitted, slot_table(condor)
-            )
-        )
+	def test_borrowme_volunteer_borrows(self, borrowme_volunteer, ocu_slot_name):
+		"""A volunteer that both the custom expression and the default admit
+		runs, and runs on the OCU's own slot -- the only place it could, the
+		other three cpus being full."""
+		assert borrowme_volunteer is not None, (
+			f"a volunteer carrying BorrowMe never borrowed the idle OCU "
+			f"in {WATCH}s")
+		assert ran_on(borrowme_volunteer) == ocu_slot_name, borrowme_volunteer
+		assert borrowme_volunteer.get("MachineAttrOCU0") is True, borrowme_volunteer
