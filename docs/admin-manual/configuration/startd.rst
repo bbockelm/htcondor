@@ -49,7 +49,7 @@ section.
     where jobs have real retirement times the capacity can be taken while the
     drain is still running and this never comes into play.  It matters when
     the drain finishes before anything can ask for what it freed -- with
-    :macro:`MAXJOBRETIREMENTTIME` of zero, for instance, where a drain can be
+    :macro:`MaxJobRetirementTime` of zero, for instance, where a drain can be
     over in seconds.
 
     The case it was added for is handing that capacity to a reservation
@@ -78,14 +78,14 @@ section.
 
 :macro-def:`PREEMPT`
     A boolean expression that, when ``True``, causes HTCondor to stop a
-    currently running job once :macro:`MAXJOBRETIREMENTTIME` has expired.
+    currently running job once ``MaxJobRetirementTime`` has expired.
     This expression is not evaluated if :macro:`WANT_SUSPEND` is ``True``.
     The default value is ``False``, such that preemption is disabled.
 
 :macro-def:`WANT_HOLD`
     A boolean expression that defaults to ``False``. When ``True`` and
     the value of :macro:`PREEMPT` becomes ``True`` and :macro:`WANT_SUSPEND` is
-    ``False`` and :macro:`MAXJOBRETIREMENTTIME` has expired, the job is put
+    ``False`` and ``MaxJobRetirementTime`` has expired, the job is put
     on hold for the reason (optionally) specified by the variables
     :macro:`WANT_HOLD_REASON` and :macro:`WANT_HOLD_SUBCODE`. As usual, the job
     owner may specify
