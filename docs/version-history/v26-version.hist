@@ -13,8 +13,12 @@
 
 - An OCU may now claim a machine that is already draining, so that a
   reservation can take the capacity a drain frees rather than losing it back
-  to the pool. This is off by default; see :macro:`OCU_MATCH_DRAINING_SLOTS`
-  and :macro:`DRAIN_FINAL_START_EXPR`.
+  to the pool. This is off by default; enable it with
+  :macro:`OCU_MATCH_DRAINING_SLOTS` and give the drain a ``-start``
+  expression that admits an OCU. A drained machine admits nothing once the
+  drain finishes, so a pool whose drains finish faster than an OCU can ask
+  for the capacity -- one with no retirement time, say -- also wants
+  :macro:`DRAIN_FINAL_START_EXPR`.
   :jira:`XXXX`
 
 - An OCU may say which other users' jobs are allowed to borrow it while it is

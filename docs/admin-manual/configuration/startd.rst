@@ -42,9 +42,18 @@ section.
     An alternate :macro:`START` expression to use once a draining machine has
     finished draining.  At that point the drain's own ``-start`` expression is
     discarded and ``Requirements`` becomes ``false``, so the drained machine
-    accepts nothing; this names something for it to accept instead.  The case
-    this exists for is handing the freed capacity to a reservation rather than
-    back to the pool::
+    accepts nothing; this names something for it to accept instead.
+
+    This is a narrow setting, and most pools do not need it.  A drain's own
+    ``-start`` expression already governs each slot as that slot frees, so
+    where jobs have real retirement times the capacity can be taken while the
+    drain is still running and this never comes into play.  It matters when
+    the drain finishes before anything can ask for what it freed -- with
+    :macro:`MAXJOBRETIREMENTTIME` of zero, for instance, where a drain can be
+    over in seconds.
+
+    The case it was added for is handing that capacity to a reservation
+    instead of back to the pool::
 
         DRAIN_FINAL_START_EXPR = IsOCUHolder =?= true
 
@@ -53,6 +62,13 @@ section.
     be willing to match OCUs to draining slots; see
     :macro:`OCU_MATCH_DRAINING_SLOTS`.  When this is not set, behavior is
     unchanged.
+
+    The alternative is to let the drain finish and resume: with
+    ``condor_drain -resume-on-completion`` the machine returns to normal
+    operation and a reservation claims it like any other, at the cost of the
+    machine being offered to the whole pool in the same negotiation cycle.
+    Note that with neither this setting nor an on-completion action, a drained
+    machine stays drained and accepts nothing until the drain is cancelled.
 
 :macro-def:`SUSPEND`
     A boolean expression that, when ``True``, causes HTCondor to suspend

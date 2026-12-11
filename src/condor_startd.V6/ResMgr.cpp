@@ -3550,11 +3550,17 @@ ResMgr::checkForDrainCompletion() {
 	// This (auto-reversibly) sets START to false when we release all claims,
 	// so that the drained machine stops accepting work and the drain can
 	// finish.  DRAIN_FINAL_START_EXPR names something to admit instead of
-	// nothing.  An OCU is the case this exists for --
-	//     DRAIN_FINAL_START_EXPR = IsOCUHolder =?= true
-	// lets a reservation take the capacity the drain just freed, before the
-	// pool takes it back.  That cannot stop the drain from completing,
-	// because a slot an OCU holds already counts as drained.
+	// nothing.
+	//
+	// It matters only when the drain gets this far before whoever wants the
+	// freed capacity can ask for it -- with a retirement time of zero, say,
+	// where the whole drain is over in a couple of seconds.  Where jobs have
+	// real retirement times this code does not run until the last of them
+	// finishes, so the drain's own -start expression is still in force as
+	// each slot frees, and there is nothing here left to do.
+	//
+	// Admitting an OCU cannot stop the drain from completing, because a slot
+	// an OCU holds already counts as drained.
 	delete draining_start_expr;
 	draining_start_expr = nullptr;
 	{
