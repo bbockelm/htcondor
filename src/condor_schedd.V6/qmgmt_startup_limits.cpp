@@ -504,6 +504,15 @@ int QmgmtHandleCreateStartupLimit(const ClassAd &request, ClassAd &reply)
     lim.max_burst_cost = std::max(0, max_burst_cost);
     if (!lim.unlimited) {
         lim.rate.init(rate_count, std::chrono::duration<double>(rate_window), now_steady, lim.burst, lim.max_burst_cost);
+        // Re-sending an existing UUID renews the limit; it must not refill the
+        // bucket. Carry the current token count over, clamped to the new
+        // bounds, so a larger rate takes effect through refill rather than as
+        // an immediate grant. Switching from unlimited to limited starts full,
+        // as a new limit does.
+        if (existing && !existing->unlimited) {
+            existing->rate.refill(now_steady);
+            lim.rate.tokens = std::clamp(existing->rate.tokens, -lim.rate.burst, lim.rate.capacity);
+        }
     } else {
         lim.rate.capacity = 0;
         lim.rate.window = std::chrono::duration<double>(rate_window);

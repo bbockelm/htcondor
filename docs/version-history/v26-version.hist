@@ -132,6 +132,11 @@
   when the submit was using late materialization in the *condor_schedd*.
   :jira:`4156`
 
+- Fixed a bug where renewing a *condor_schedd* startup limit refilled its
+  token bucket, so a limit renewed more often than its window allowed more
+  job starts than its rate.
+  :jira:`XXXX`
+
 *** 26.0.4 bugs
 
 - Fixed a bug when Hierarchical Group quotas are enabled in the

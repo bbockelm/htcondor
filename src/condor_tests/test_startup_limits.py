@@ -31,7 +31,13 @@ def _find_helper():
     return None
 
 
-def _create_limit(helper_path, schedd_address, *, tag, expr, count, window, expires=120, name=None, cost_expr=None, burst=None, max_burst_cost=None):
+def _create_limit(helper_path, schedd_address, *, tag, **kwargs):
+    _install_limit(helper_path, schedd_address, tag=tag, **kwargs)
+    return tag
+
+
+def _install_limit(helper_path, schedd_address, *, tag, expr, count, window, expires=120, name=None, cost_expr=None, burst=None, max_burst_cost=None, uuid=None):
+    """Send CREATE_STARTUP_LIMIT; pass the uuid of an installed limit to update it. Returns the limit's uuid."""
     cmd = [
         str(helper_path),
         "--create",
@@ -48,6 +54,8 @@ def _create_limit(helper_path, schedd_address, *, tag, expr, count, window, expi
         "--expires",
         str(expires),
     ]
+    if uuid:
+        cmd.extend(["--uuid", uuid])
     if name:
         cmd.extend(["--name", name])
     if cost_expr:
@@ -60,7 +68,7 @@ def _create_limit(helper_path, schedd_address, *, tag, expr, count, window, expi
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"failed to create startup limit: {proc.stdout} {proc.stderr}")
-    return tag
+    return proc.stdout.strip().splitlines()[-1].strip()
 
 
 def _query_limit(helper_path, schedd_address, tag, *, attempts=3, retry_delay=1):
@@ -524,3 +532,76 @@ class TestStartupLimitMonitoring:
         # A zero-count (monitoring) limit must record startups without throttling.
         # At least one startup per submitted job; claim reuse can push this higher.
         assert info["allowed"] >= 2
+
+
+def _observe_no_new_starts(helper_path, schedd_address, tag, before, *, renew=None, duration=40, interval=4):
+    """Poll the limit for duration seconds, calling renew() before each poll.
+
+    Fail as soon as the limit allows another start; return the last query.
+    """
+    deadline = time.time() + duration
+    info = before
+    while time.time() < deadline:
+        if renew:
+            renew()
+        time.sleep(interval)
+        info = _query_limit(helper_path, schedd_address, tag)
+        assert info["allowed"] == before["allowed"], f"limit allowed another start: before={before} after={info}"
+    return info
+
+
+def _renewal_jobs(the_condor, path_to_sleep, test_dir, group):
+    desc = {
+        "executable": path_to_sleep,
+        "arguments": "0",
+        "log": test_dir / f"{group}_$(CLUSTER).log",
+        "+LimitGroup": f'"{group}"',
+    }
+    return the_condor.submit(description=desc, count=4)
+
+
+def _wait_until_throttled(helper_path, schedd_address, tag):
+    # One token per 600s: exactly one start, then every attempt is skipped.
+    info = _wait_for_limit(
+        helper_path,
+        schedd_address,
+        tag,
+        lambda i: i["allowed"] >= 1 and i["skipped"] > 0,
+        timeout=120,
+        interval=2,
+    )
+    assert info["allowed"] == 1
+    return info
+
+
+class TestStartupLimitRenewal:
+    def test_renewal_does_not_refill(self, helper_path, schedd_address, path_to_sleep, test_dir, the_condor):
+        params = dict(tag="renew-limit", name="renew", expr='JOB.LimitGroup == "renew"', count=1, window=600, expires=300)
+        uuid = _install_limit(helper_path, schedd_address, **params)
+        jobs = _renewal_jobs(the_condor, path_to_sleep, test_dir, "renew")
+        before = _wait_until_throttled(helper_path, schedd_address, "renew-limit")
+
+        # Re-sending the same UUID and parameters renews the expiration; it
+        # must not hand the limit a fresh bucket.
+        def renew():
+            assert _install_limit(helper_path, schedd_address, uuid=uuid, **params) == uuid
+
+        after = _observe_no_new_starts(helper_path, schedd_address, "renew-limit", before, renew=renew)
+        assert after["skipped"] > before["skipped"]
+        jobs.remove()
+
+    def test_rate_increase_does_not_refill(self, helper_path, schedd_address, path_to_sleep, test_dir, the_condor):
+        params = dict(tag="raise-limit", name="raise", expr='JOB.LimitGroup == "raise"', count=1, window=600, expires=300)
+        uuid = _install_limit(helper_path, schedd_address, **params)
+        jobs = _renewal_jobs(the_condor, path_to_sleep, test_dir, "raise")
+        before = _wait_until_throttled(helper_path, schedd_address, "raise-limit")
+
+        # Raising the rate on an empty bucket changes the refill rate
+        # (5 per 600s, under one token in the observation period); it does
+        # not grant the new capacity at once.
+        params["count"] = 5
+        assert _install_limit(helper_path, schedd_address, uuid=uuid, **params) == uuid
+
+        after = _observe_no_new_starts(helper_path, schedd_address, "raise-limit", before, duration=30)
+        assert after["skipped"] > before["skipped"]
+        jobs.remove()

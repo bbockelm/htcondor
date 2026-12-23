@@ -23,6 +23,7 @@ void usage()
     std::cerr << "Usage: startup_limit_ctl --create|--query [options]\n"
               << "  --schedd <name|addr>  target schedd (default: local)\n"
               << "  --tag <tag>           tag for create / filter for query\n"
+              << "  --uuid <uuid>         UUID of an existing limit to update (create)\n"
               << "  --name <name>         friendly name (create)\n"
               << "  --expr <expr>         ClassAd expression (create)\n"
               << "  --count <N>           rate count (create)\n"
@@ -77,6 +78,7 @@ int main(int argc, char **argv)
     bool verbose = false;
     std::string schedd_arg;
     std::string tag;
+    std::string uuid_arg;
     std::string name;
     std::string expr = "true";
     std::string cost_expr = "1";
@@ -92,6 +94,7 @@ int main(int argc, char **argv)
         else if (a == "--query") { do_query = true; }
         else if (a == "--schedd" && i + 1 < argc) { schedd_arg = argv[++i]; }
         else if (a == "--tag" && i + 1 < argc) { tag = argv[++i]; }
+        else if (a == "--uuid" && i + 1 < argc) { uuid_arg = argv[++i]; }
         else if (a == "--name" && i + 1 < argc) { name = argv[++i]; }
         else if (a == "--expr" && i + 1 < argc) { expr = argv[++i]; }
         else if (a == "--count" && i + 1 < argc) { if (!parse_int(argv[++i], rate_count)) { usage(); return 1; } }
@@ -123,6 +126,7 @@ int main(int argc, char **argv)
     ClassAd req;
     if (do_create) {
         req.InsertAttr(ATTR_STARTUP_LIMIT_TAG, tag);
+        if (!uuid_arg.empty()) { req.InsertAttr(ATTR_STARTUP_LIMIT_UUID, uuid_arg); }
         if (!name.empty()) { req.InsertAttr(ATTR_STARTUP_LIMIT_NAME, name); }
 
         classad::ClassAdParser expr_parser;
