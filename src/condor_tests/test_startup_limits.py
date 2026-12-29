@@ -84,7 +84,7 @@ def _query_limit(helper_path, schedd_address, tag, *, attempts=3, retry_delay=1)
             err = f"no startup limit data returned for tag {tag}"
             continue
         fields = lines[-1].split()
-        if len(fields) < 5:
+        if len(fields) < 6:
             raise RuntimeError(f"unexpected startup limit output: {lines[-1]}")
         return {
             "tag": fields[0],
@@ -92,6 +92,7 @@ def _query_limit(helper_path, schedd_address, tag, *, attempts=3, retry_delay=1)
             "skipped": int(fields[2]),
             "ignored": int(fields[3]),
             "allowed": int(fields[4]),
+            "last_skipped": int(fields[5]),
         }
     raise RuntimeError(f"{err} (after {attempts} attempts)")
 
@@ -368,6 +369,7 @@ class TestStartupLimitBelowThreshold:
         info = _query_limit(helper_path, schedd_address, permissive_limit)
         assert info["skipped"] == 0
         assert info["ignored"] == 0
+        assert info["last_skipped"] == 0
 
 
 class TestStartupLimitPerType:
@@ -400,6 +402,7 @@ class TestStartupLimitPerType:
 
         info = _query_limit(helper_path, schedd_address, type_a_limit)
         assert info["skipped"] > 0
+        assert info["last_skipped"] > 0
         # Fast jobs should not be counted against the type A limit; ignored may stay at 0.
         assert info["ignored"] >= 0
 
