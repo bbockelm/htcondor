@@ -831,6 +831,7 @@
 #define ATTR_STARTUP_LIMIT_COST_ALLOWED  "StartupLimitCostAllowed"
 #define ATTR_STARTUP_LIMIT_MATCHES_IGNORED "StartupLimitMatchesIgnored"
 #define ATTR_STARTUP_LIMIT_LAST_IGNORED  "StartupLimitLastIgnoredTime"
+#define ATTR_STARTUP_LIMIT_LAST_SKIPPED  "StartupLimitLastSkippedTime"
 #define ATTR_STARTUP_LIMIT_IGNORED_USERS "StartupLimitIgnoredSources"
 #define ATTR_STATE  "State"
 #define ATTR_STARTER_IP_ADDR  "StarterIpAddr"

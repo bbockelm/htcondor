@@ -67,7 +67,7 @@ Core pieces:
 
 ### Attributes (ClassAd)
 - Inputs: `StartupLimitTag`, `StartupLimitName` (opt), `StartupLimitExpr`, `StartupLimitCostExpr` (opt, default "1"), `StartupLimitRateCount`, `StartupLimitRateWindow`, `StartupLimitBurst` (opt), `StartupLimitMaxBurstCost` (opt), `StartupLimitExpiration`.
-- Outputs (query): above plus `StartupLimitUUID`, `StartupLimitJobsSkipped`, `StartupLimitMatchesIgnored`, `StartupLimitLastIgnored` (opt), `StartupLimitIgnoredUsers` (set string), and expiration.
+- Outputs (query): above plus `StartupLimitUUID`, `StartupLimitJobsSkipped`, `StartupLimitMatchesIgnored`, `StartupLimitLastIgnoredTime` (opt), `StartupLimitLastSkippedTime` (opt), `StartupLimitIgnoredSources` (set string), and expiration.
 
 ### Tests
 - **Ornithology/pytest `test_startup_limits.py`**: covers creation, query, basic rate limiting, burst allowance, per-job cost expression, max-burst-cost capping, ignore tracking, ban window, and requirement adjustment behavior.

@@ -203,13 +203,14 @@ int main(int argc, char **argv)
             if (verbose) {
                 print_ad(ad);
             } else {
-                long long skipped = 0, ignored = 0, allowed = 0;
+                long long skipped = 0, ignored = 0, allowed = 0, last_skipped = 0;
                 ad.LookupInteger(ATTR_STARTUP_LIMIT_JOBS_SKIPPED, skipped);
                 ad.LookupInteger(ATTR_STARTUP_LIMIT_MATCHES_IGNORED, ignored);
                 ad.LookupInteger(ATTR_STARTUP_LIMIT_JOBS_ALLOWED, allowed);
+                ad.LookupInteger(ATTR_STARTUP_LIMIT_LAST_SKIPPED, last_skipped);
                 std::string name_out;
                 ad.LookupString(ATTR_STARTUP_LIMIT_NAME, name_out);
-                std::cout << ad_tag << " " << name_out << " " << skipped << " " << ignored << " " << allowed << "\n";
+                std::cout << ad_tag << " " << name_out << " " << skipped << " " << ignored << " " << allowed << " " << last_skipped << "\n";
             }
         }
         if (!got_last) {

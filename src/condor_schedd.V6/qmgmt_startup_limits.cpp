@@ -111,6 +111,7 @@ struct StartupLimit {
     long long block_seconds_reported{0};
     time_t last_report_time{0};
     time_t last_ignored{0};
+    time_t last_skipped{0};
     std::unordered_map<std::string, time_t> ignored_sources; // key=user|pool
 };
 
@@ -326,6 +327,7 @@ static void fill_limit_ad(const StartupLimit &lim, ClassAd &ad)
     ad.Assign(ATTR_STARTUP_LIMIT_JOBS_SKIPPED, lim.jobs_skipped);
     ad.Assign(ATTR_STARTUP_LIMIT_MATCHES_IGNORED, lim.matches_ignored);
     if (lim.last_ignored) { ad.Assign(ATTR_STARTUP_LIMIT_LAST_IGNORED, (long long)lim.last_ignored); }
+    if (lim.last_skipped) { ad.Assign(ATTR_STARTUP_LIMIT_LAST_SKIPPED, (long long)lim.last_skipped); }
     if (!lim.ignored_sources.empty()) {
         std::set<std::string> keys;
         for (const auto &kv : lim.ignored_sources) { keys.insert(kv.first); }
@@ -463,6 +465,7 @@ int QmgmtHandleCreateStartupLimit(const ClassAd &request, ClassAd &reply)
         lim.jobs_skipped = existing->jobs_skipped;
         lim.matches_ignored = existing->matches_ignored;
         lim.last_ignored = existing->last_ignored;
+        lim.last_skipped = existing->last_skipped;
         lim.ignored_sources = existing->ignored_sources;
         lim.display_name = existing->display_name;
         lim.block_seconds = existing->block_seconds;
@@ -616,7 +619,10 @@ bool StartupLimitsAllowJob(JobQueueJob *job, ClassAd *match_ad, const char *user
             }
             // record_stats only guards blocked accounting; some callers recheck limits on failure
             // and we do not want to double-count skips if both attempts fail.
-            if (record_stats) { lim.jobs_skipped++; }
+            if (record_stats) {
+                lim.jobs_skipped++;
+                lim.last_skipped = now_wall;
+            }
             allowed = false;
             if (blocked_limits) { blocked_limits->insert(lim.uuid); }
         } else {
