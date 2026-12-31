@@ -75,6 +75,18 @@ static bool test_launcher_args() {
 			"--translate-gid squash-guest:6:1001:4294967289" },
 		{ "trusted ids", { IDS, "--trusted-uid=99", "--trusted-gid=98", "--", "--fd=3", "--shared-dir=/b" },
 			"0 /v --fd=3 [/b]" },
+		{ "plugin mountpoint", { IDS, "--trusted-uid=99", "--trusted-gid=98", "--plugin-mountpoint=/run/p/v/mnt",
+			"--plugin-dir=staging", "--", "--fd=3", "--shared-dir=/b/staging" }, "0 /v --fd=3 [/b/staging]" },
+		{ "plugin mountpoint, untrusted", { IDS, "--plugin-mountpoint=/run/p/v/mnt", "--plugin-dir=staging",
+			"--", "--shared-dir=/b/staging" }, "1" },
+		{ "plugin mountpoint, relative", { IDS, "--trusted-uid=99", "--trusted-gid=98", "--plugin-mountpoint=v/mnt",
+			"--plugin-dir=staging", "--", "--shared-dir=/b/staging" }, "1" },
+		{ "plugin dir ..", { IDS, "--trusted-uid=99", "--trusted-gid=98", "--plugin-mountpoint=/run/v/mnt",
+			"--plugin-dir=..", "--", "--shared-dir=/b/staging" }, "1" },
+		{ "plugin dir a/b", { IDS, "--trusted-uid=99", "--trusted-gid=98", "--plugin-mountpoint=/run/v/mnt",
+			"--plugin-dir=a/b", "--", "--shared-dir=/b/staging" }, "1" },
+		{ "plugin mountpoint alone", { IDS, "--trusted-uid=99", "--trusted-gid=98", "--plugin-mountpoint=/run/v/mnt",
+			"--", "--shared-dir=/b/staging" }, "2" },
 		{ "launcher sandbox, guest root", { IDS, "--launcher-sandbox", "--", "--fd=3", "--shared-dir", "/b/x" },
 			"0 /v --fd=3 [/b/x] --sandbox=none "
 			"--translate-uid map:0:1000:1 --translate-uid squash-guest:1:65534:4294967294 "

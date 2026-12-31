@@ -718,6 +718,15 @@ prepare_volumes(const ClassAd &job_ad, const VirtiofsLauncherConfig &cfg, long l
 			refused = true;
 			return false;
 		}
+		// For a volume from a plugin, the launcher bind-mounts the
+		// plugin's mountpoint on <source>/<tag>.
+		std::string plugin_mountpoint;
+		job_ad.LookupString(prefix + "PLUGIN_MOUNTPOINT", plugin_mountpoint);
+		if ( ! plugin_mountpoint.empty() && ! plain_path(plugin_mountpoint)) {
+			formatstr(err, "volume %s has an unusual plugin mountpoint", tag.c_str());
+			refused = true;
+			return false;
+		}
 		// The launcher makes these checks again when libvirt starts it.
 		// The starter exports the working directory, which belongs to
 		// the job's user, as the tag "scratch"; other bases must be
@@ -759,6 +768,10 @@ prepare_volumes(const ClassAd &job_ad, const VirtiofsLauncherConfig &cfg, long l
 		}
 		if (have_guest_uid) {
 			formatstr_cat(script, " --guest-uid=%lu --guest-gid=%lu", guest_uid, guest_gid);
+		}
+		if ( ! plugin_mountpoint.empty()) {
+			script += " --plugin-mountpoint=" + shell_quote(plugin_mountpoint) +
+				" --plugin-dir=" + shell_quote(tag);
 		}
 		if (launcher_sandbox) {
 			script += " --launcher-sandbox";

@@ -44,6 +44,11 @@
   scratch directory from being shared.
   :jira:`4180`
 
+- A volume for a **kvm** job's guest can now come from a Docker volume
+  plugin, with :macro:`VM_VOLUME_DIR_xxx_TYPE` set to ``volume``; Docker
+  itself is not needed.
+  :jira:`4182`
+
 - Set TCP socket option IP_BIND_ADDRESS_NO_PORT to allow for more shadows
   to run without *condor_shared_port* and to avoid problems with TIME_WAIT
   sockets on restart.

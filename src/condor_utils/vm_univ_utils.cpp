@@ -335,6 +335,10 @@ parse_virtiofs_launcher_args(int argc, const char *const argv[],
 			args.base = val;
 		} else if (virtiofs_arg_value(arg, "--virtiofsd=", val)) {
 			args.virtiofsd = val;
+		} else if (virtiofs_arg_value(arg, "--plugin-mountpoint=", val)) {
+			args.plugin_mountpoint = val;
+		} else if (virtiofs_arg_value(arg, "--plugin-dir=", val)) {
+			args.plugin_dir = val;
 		} else if (strcmp(arg, "--launcher-sandbox") == 0) {
 			args.launcher_sandbox = true;
 		} else {
@@ -346,7 +350,8 @@ parse_virtiofs_launcher_args(int argc, const char *const argv[],
 		}
 	}
 	if ( ! have_uid || ! have_gid || args.base.empty() || args.virtiofsd.empty() ||
-		(have_guest_gid && ! args.have_guest) || have_trusted_uid != have_trusted_gid) {
+		(have_guest_gid && ! args.have_guest) || have_trusted_uid != have_trusted_gid ||
+		args.plugin_mountpoint.empty() != args.plugin_dir.empty()) {
 		err = "missing or inconsistent arguments";
 		return 2;
 	}
@@ -365,6 +370,21 @@ parse_virtiofs_launcher_args(int argc, const char *const argv[],
 	}
 	if ( ! have_guest_gid) {
 		args.guest_gid = args.guest_uid;
+	}
+	if ( ! args.plugin_mountpoint.empty()) {
+		if ( ! args.have_trusted) {
+			err = "a plugin mountpoint needs --trusted-uid";
+			return 1;
+		}
+		if (args.plugin_mountpoint[0] != '/') {
+			err = "--plugin-mountpoint must be an absolute path";
+			return 1;
+		}
+		if (args.plugin_dir == "." || args.plugin_dir == ".." ||
+			args.plugin_dir.find('/') != std::string::npos) {
+			formatstr(err, "--plugin-dir %s is not a plain name", args.plugin_dir.c_str());
+			return 1;
+		}
 	}
 
 	// The arguments libvirt gives virtiofsd, with --shared-dir set aside.
