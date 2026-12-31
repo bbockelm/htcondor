@@ -494,6 +494,8 @@ userlog_to_classads.cpp
 userlog_to_classads.h
 vm_univ_utils.cpp
 vm_univ_utils.h
+volume_plugin.cpp
+volume_plugin.h
 wait_for_user_log.cpp
 wait_for_user_log.h
 waker.cpp
