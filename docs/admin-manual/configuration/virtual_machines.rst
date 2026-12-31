@@ -160,7 +160,9 @@ machine within the pool. They specify items related to the
     A list of the names of volumes that **kvm** guests may mount, each
     defined by :macro:`VM_VOLUME_DIR_xxx`. The *condor_startd* advertises
     ``HasVMVolume<NAME> = True`` for each one, so that jobs can match on
-    it, when it advertises :ad-attr:`HasVMVolumes` as ``True``.
+    it, when it advertises :ad-attr:`HasVMVolumes` as ``True``. For a
+    volume from a Docker volume plugin, it does so only while it finds
+    the plugin.
 
 :macro-def:`VM_MOUNT_VOLUMES[Virtual Machines]`
     A list of the volumes, each defined by :macro:`VM_VOLUME_DIR_xxx`, that
@@ -171,7 +173,8 @@ machine within the pool. They specify items related to the
 
 :macro-def:`VM_VOLUME_DIR_xxx[Virtual Machines]`
     Defines the volume named xxx as ``source[:tag[:ro]]``. The source is a
-    directory on the Execution Point. The tag is the name the guest mounts
+    directory on the Execution Point, or the name of a volume from a
+    plugin (see :macro:`VM_VOLUME_DIR_xxx_TYPE`). The tag is the name the guest mounts
     it by; it defaults to xxx in lower case, is 1 to 36 letters, digits,
     ``_``, ``-`` or ``.``, and may not be ``scratch``. ``ro`` makes the
     volume read-only. The value is evaluated as a ClassAd expression in
@@ -197,6 +200,23 @@ machine within the pool. They specify items related to the
     A ClassAd expression, evaluated in the context of the slot ad and the
     job ad, with the same name spaces as :macro:`VM_VOLUME_DIR_xxx`. The
     guest gets the volume named xxx only when it evaluates to ``True``.
+
+:macro-def:`VM_VOLUME_DIR_xxx_TYPE[Virtual Machines]`
+    ``bind`` (the default) for a directory on the Execution Point, or
+    ``volume`` for a volume from a Docker volume plugin. With ``volume``,
+    the source in :macro:`VM_VOLUME_DIR_xxx` is the name of the volume,
+    :macro:`VM_VOLUME_DIR_xxx_MOUNT_OPTS` names the plugin, and there is
+    no :macro:`VM_VOLUME_DIR_xxx_BASE`. See
+    :ref:`admin-manual/ep-policy-configuration:volumes from docker volume plugins`.
+
+:macro-def:`VM_VOLUME_DIR_xxx_MOUNT_OPTS[Virtual Machines]`
+    For a volume whose :macro:`VM_VOLUME_DIR_xxx_TYPE` is ``volume``, the
+    plugin and its options, in the syntax of Docker's ``--mount``:
+    ``volume-driver=<plugin>`` and any number of
+    ``volume-opt=<key>=<value>``, separated by commas. ``volume-nocopy``
+    is accepted and has no effect, and ``readonly`` makes the volume
+    read-only. Other options, such as ``volume-subpath``, put the job on
+    hold. It is evaluated like :macro:`VM_VOLUME_DIR_xxx`.
 
 :macro-def:`VM_VIRTIOFSD[Virtual Machines]`
     The path to virtiofsd, the program that serves a volume to the guest.

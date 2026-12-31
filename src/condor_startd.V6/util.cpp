@@ -25,6 +25,11 @@
 #include "daemon.h"
 #include "filesystem_remap.h"
 #include "docker-api.h"
+#include "volume_plugin.h"
+
+// Seconds for each call to a volume plugin when removing volumes that a
+// starter left; the startd waits for them.
+static const int PLUGIN_VOLUME_CLEANUP_TIMEOUT = 20;
 
 // helper method to determine whether the given execute directory
 // is root-squashed. this function assumes that the given directory
@@ -272,6 +277,8 @@ cleanup_execute_dirs(const std::string &exec_path)
 		execute_dir.Rewind();
 		while (execute_dir.Next()) {
 			check_recovery_file(execute_dir.GetFullPath(), true);
+			// Volumes from plugins that a VM job's starter left
+			htcondor::CleanupPluginVolumeRecord(execute_dir.GetFullPath(), PLUGIN_VOLUME_CLEANUP_TIMEOUT);
 		}
 
 		execute_dir.Remove_Entire_Directory();
@@ -382,6 +389,12 @@ cleanup_execute_dir(int pid, const char *exec_path, const char * lv_name, bool r
 	// pid_dir_path ends with a directory separater char here, which check_recovery_file requires
 
 	check_recovery_file(pid_dir_path, abnormal_exit);
+
+#ifndef WIN32
+	// Volumes from plugins that a VM job's starter left, before the slot
+	// directory, which lists them, goes away.
+	htcondor::CleanupPluginVolumeRecord(pid_dir_path, PLUGIN_VOLUME_CLEANUP_TIMEOUT);
+#endif
 
 	auto * volman = resmgr->getVolumeManager();
 	if (lv_name && volman && volman->is_enabled()) {

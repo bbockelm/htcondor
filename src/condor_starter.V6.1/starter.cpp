@@ -63,9 +63,13 @@
 
 #include <optional>
 #include "guidance.h"
+#include "volume_plugin.h"
 #ifdef WIN32
 #include <codecvt> // for utf8 to wchar
 #endif
+
+// Seconds for each call to a volume plugin when cleaning up.
+static const int PLUGIN_VOLUME_CLEANUP_TIMEOUT = 20;
 
 
 extern void main_shutdown_fast();
@@ -4198,6 +4202,15 @@ Starter::removeTempExecuteDir([[maybe_unused]] int& exit_code, const char * move
 	if (chdir(Execute)) {
 		dprintf(D_ALWAYS, "Error: chdir(%s) failed: %s\n", Execute, strerror(errno));
 	}
+
+#if !defined(WIN32)
+	// The volumes a VM job got from plugins, if they were not released
+	// (as after an EXCEPT).
+	const char *slot_dir = GetSlotDir();
+	if (slot_dir && slot_dir[0]) {
+		htcondor::CleanupPluginVolumeRecord(slot_dir, PLUGIN_VOLUME_CLEANUP_TIMEOUT);
+	}
+#endif
 
 #ifdef LINUX
 	if (m_lv_handle) {

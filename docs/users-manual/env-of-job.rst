@@ -696,6 +696,19 @@ transferred back; subdirectories are not, unless they are listed in
 choice. With :subcom:`vm_no_output_vm` set to ``True``, nothing is
 returned.
 
+A volume that the administrator takes from a volume plugin, such as a
+CephFS share, has its files one directory down, in a directory named
+after the tag. For a volume with the tag ``staging``:
+
+.. code-block:: console
+
+    # mount -t virtiofs staging /mnt/staging-volume
+    # mount --bind /mnt/staging-volume/staging /staging
+
+If, once the virtual machine has stopped, the plugin reports that such a
+volume failed, for example that some writes were lost, the attempt fails:
+no output is returned, and the job runs again.
+
 A job that does not want the scratch directory shared can set
 
 .. code-block:: condor-submit

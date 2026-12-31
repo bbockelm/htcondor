@@ -41,8 +41,10 @@
 #include "vm_univ_utils.h"
 #include "condor_daemon_client.h"
 #include "mount_volumes.h"
+#include "safe_open.h"
 
 extern class Starter *starter;
+extern const char* JOB_WRAPPER_FAILURE_FILE;
 
 #define NULLSTRING "NULL"
 
@@ -256,13 +258,14 @@ vm_scratch_dir()
 
 // Resolves the directories a kvm job's guest gets over virtiofs: the
 // working directory, as tag "scratch" (unless the job sets
-// VMScratchExport to false), and the volumes in VM_MOUNT_VOLUMES.
+// VMScratchExport to false), and the volumes in VM_MOUNT_VOLUMES,
+// getting those from volume plugins through plugin_volumes.
 // Fills attrs with the VM_VOLUME_* attributes for the VM helper;
 // VM_VOLUME_COUNT is always set.  Returns false with hold_reason set if
 // a volume is refused.
 static bool
 resolve_vm_volumes(const std::string &vm_type, ClassAd *job_ad,
-	ClassAd &attrs, std::string &hold_reason)
+	VMPluginVolumes &plugin_volumes, ClassAd &attrs, std::string &hold_reason)
 {
 	int count = 0;
 	attrs.Assign("VM_VOLUME_COUNT", count);
@@ -283,6 +286,9 @@ resolve_vm_volumes(const std::string &vm_type, ClassAd *job_ad,
 
 	std::vector<htcondor::ResolvedVolume> vols;
 	std::vector<bool> readonly;
+	// For volumes from plugins: their options, and their mountpoints.
+	std::vector<htcondor::VolumePluginOptions> plugin_opts;
+	std::vector<std::string> mountpoints;
 
 	// The VM GAHP needs these whether or not it gets the job ad's.
 	for (const char *attr: { ATTR_VM_VOLUME_GUEST_UID, ATTR_VM_VOLUME_GUEST_GID }) {
@@ -309,6 +315,7 @@ resolve_vm_volumes(const std::string &vm_type, ClassAd *job_ad,
 		scratch.target = "scratch";
 		vols.push_back(scratch);
 		readonly.push_back(false);
+		plugin_opts.emplace_back();
 		first_volume = 1;
 	}
 
@@ -346,12 +353,24 @@ resolve_vm_volumes(const std::string &vm_type, ClassAd *job_ad,
 				return false;
 			}
 		}
+		htcondor::VolumePluginOptions popts;
+		if (vol.plugin) {
+			std::string err;
+			if ( ! htcondor::ParseVolumePluginOptions(vol.mount_opts, popts, err)) {
+				formatstr(hold_reason, "VM volume %s refused: VM_VOLUME_DIR_%s_MOUNT_OPTS: %s",
+					name.c_str(), name.c_str(), err.c_str());
+				return false;
+			}
+			ro = ro || popts.readonly;
+		}
 		vols.push_back(vol);
 		readonly.push_back(ro);
+		plugin_opts.push_back(popts);
 	}
+	mountpoints.resize(vols.size());
 
 	for (size_t i = 0; i < vols.size(); ++i) {
-		const auto &vol = vols[i];
+		auto &vol = vols[i];
 		if ( ! valid_volume_tag(vol.target)) {
 			formatstr(hold_reason, "VM volume %s refused: tag '%s' is not 1 to 36 "
 				"letters, digits, '_', '-' or '.'", vol.name.c_str(), vol.target.c_str());
@@ -366,6 +385,22 @@ resolve_vm_volumes(const std::string &vm_type, ClassAd *job_ad,
 			if (strcasecmp(vols[j].target.c_str(), vol.target.c_str()) == MATCH) {
 				formatstr(hold_reason, "VM volume %s refused: tag '%s' is already used",
 					vol.name.c_str(), vol.target.c_str());
+				return false;
+			}
+		}
+		// A volume from a plugin is exported from directories the
+		// starter makes; see VMPluginVolumes.
+		if (vol.plugin) {
+			std::string err, volume_name = vol.source;
+			if ( ! plugin_volumes.Acquire(volume_name, vol.target, plugin_opts[i], vol.source,
+					vol.base, mountpoints[i], err)) {
+				formatstr(hold_reason, "VM volume %s (%s from plugin %s) failed: %s", vol.name.c_str(),
+					volume_name.c_str(), plugin_opts[i].driver.c_str(), err.c_str());
+				return false;
+			}
+			if ( ! passable_volume_path(mountpoints[i])) {
+				formatstr(hold_reason, "VM volume %s refused: the plugin's mountpoint %s contains "
+					"a space, a control character, '\"' or '\\'", vol.name.c_str(), mountpoints[i].c_str());
 				return false;
 			}
 		}
@@ -413,6 +448,9 @@ resolve_vm_volumes(const std::string &vm_type, ClassAd *job_ad,
 		attrs.Assign(prefix + "SOURCE", vol.source);
 		attrs.Assign(prefix + "BASE", vol.base);
 		attrs.Assign(prefix + "READONLY", (bool)readonly[i]);
+		if (vol.plugin) {
+			attrs.Assign(prefix + "PLUGIN_MOUNTPOINT", mountpoints[i]);
+		}
 		dprintf(D_ALWAYS, "Exporting %s to the VM as tag %s%s\n", vol.source.c_str(),
 			vol.target.c_str(), readonly[i] ? " (read-only)" : "");
 		++count;
@@ -576,9 +614,17 @@ VMProc::StartJob()
 		set_priv( oldpriv );
 	}
 
+	// Volumes from plugins are released if the VM does not start.
+	struct ReleaseOnFailure {
+		VMPluginVolumes &vols;
+		bool started{false};
+		~ReleaseOnFailure() { if ( ! started) { vols.Release(); } }
+	} release_on_failure{m_plugin_volumes};
+
 	ClassAd vm_volume_attrs;
 	std::string volume_hold_reason;
-	if ( ! resolve_vm_volumes(m_vm_type, JobAd, vm_volume_attrs, volume_hold_reason)) {
+	if ( ! resolve_vm_volumes(m_vm_type, JobAd, m_plugin_volumes, vm_volume_attrs,
+			volume_hold_reason)) {
 		dprintf(D_ALWAYS, "%s\n", volume_hold_reason.c_str());
 		starter->jic->notifyStarterError(volume_hold_reason.c_str(), true,
 				CONDOR_HOLD_CODE::FailedToCreateProcess, 0);
@@ -914,6 +960,7 @@ VMProc::StartJob()
 
 	// If we do manage to launch, clear the FTL attributes.
 	handleFTL(nullptr);
+	release_on_failure.started = true;
 	return true;
 }
 
@@ -1178,6 +1225,53 @@ VMProc::CheckStatus( int /* timerID */ )
 	return;
 }
 
+// Fails the attempt because a volume plugin could not unmount a volume
+// (its reply may say that the job's writes did not all reach storage).
+// As with a job wrapper's failure, the starter writes the reason to
+// .job_wrapper_failure, where UserProc::JobReaper() finds it and ends the
+// attempt as a starter error: no output is transferred and the job goes
+// back to the queue.  To put the job on hold instead, call
+// starter->jic->notifyStarterError() with a hold code here.
+static void
+fail_attempt_for_volumes(const std::string &reason)
+{
+	std::string filename;
+	formatstr(filename, "%s%c%s", starter->GetWorkingDir(WD::OUTER),
+		DIR_DELIM_CHAR, JOB_WRAPPER_FAILURE_FILE);
+	std::string msg = "VM volume failed: " + reason;
+	if (msg.size() > 2000) {
+		msg.resize(2000);
+		msg += "...";
+	}
+	msg += "\n";
+
+	int fd = -1;
+	int open_errno = 0;
+	{
+		// The job's user reads the file.  Restore our priv before an
+		// EXCEPT, which runs the starter's cleanup.
+		TemporaryPrivSentry sentry(PRIV_USER);
+		fd = safe_create_fail_if_exists(filename.c_str(), O_WRONLY, 0644);
+		open_errno = errno;
+	}
+	if (fd < 0) {
+		if (open_errno == EEXIST) {
+			// The attempt fails for that file's reason instead.
+			dprintf(D_ALWAYS, "%s already exists; not adding: %s",
+				filename.c_str(), msg.c_str());
+		} else {
+			// Without the file, the attempt would end as a success.
+			EXCEPT("Cannot create %s (%s); %s", filename.c_str(),
+				strerror(open_errno), msg.c_str());
+		}
+		return;
+	}
+	if (write(fd, msg.data(), msg.size()) != (ssize_t)msg.size()) {
+		dprintf(D_ERROR, "Writing %s: %s\n", filename.c_str(), strerror(errno));
+	}
+	close(fd);
+}
+
 ReapResult
 VMProc::JobReaper(int pid, int status)
 {
@@ -1186,6 +1280,15 @@ VMProc::JobReaper(int pid, int status)
 	// Ok, vm_gahp server exited
 	// Make sure that all allocated structures are freed
 	cleanup();
+
+	// The guest is gone, and with it the virtiofsd using its volumes.
+	// Unmount them before OsProc::JobReaper() decides how the attempt
+	// ended, since a plugin's Unmount can report lost writes.
+	std::string unmount_errors;
+	if ( ! m_plugin_volumes.Unmount(unmount_errors)) {
+		fail_attempt_for_volumes(unmount_errors);
+	}
+	m_plugin_volumes.Release();
 
 	// This will reset num_pids for us, too.
 	return OsProc::JobReaper( pid, status );
