@@ -28,6 +28,7 @@
 #include "safe_open.h"
 #include "mount_volumes.h"
 #include "virtiofs_launchers.h"
+#include "virtiofs_sandbox.h"
 
 #include <libvirt/libvirt.h>
 #include <libvirt/virterror.h>
@@ -449,7 +450,8 @@ read_sysctl(const char *name)
 // virtiofsd's --sandbox=namespace creates.  A child switches to uid and
 // gid, then creates a user namespace and, inside it, mount, PID and
 // network namespaces; it runs no other program.  On failure, sets why,
-// naming the sysctl that prevents it if one does.
+// naming the sysctl that prevents it if one does.  Must be called as
+// root.
 static bool
 unprivileged_namespaces_work(uid_t uid, gid_t gid, std::string &why)
 {
@@ -521,19 +523,112 @@ unprivileged_namespaces_work(uid_t uid, gid_t gid, std::string &why)
 	} else if (read_sysctl("kernel.unprivileged_userns_clone") == "0") {
 		sysctl = "kernel.unprivileged_userns_clone is 0";
 	}
-	formatstr(why, "virtiofsd's namespace sandbox would fail: a process without "
-		"privileges cannot %s (%s)", step, strerror(result[1]));
+	formatstr(why, "uid %u cannot %s (%s)", (unsigned)uid, step, strerror(result[1]));
 	if ( ! sysctl.empty()) {
 		formatstr_cat(why, "; the sysctl %s", sysctl.c_str());
-	} else {
-		why += "; check the sysctls user.max_user_namespaces and "
-			"kernel.apparmor_restrict_unprivileged_userns";
 	}
 	return false;
 }
 
-bool
-VirtiofsAvailable(const std::string &vm_type, std::string &why)
+// Whether condor_virtiofs_launcher can build virtiofsd's sandbox as root:
+// a child creates mount, PID, network and IPC namespaces, and the kernel
+// has the mount API calls the launcher uses (Linux 5.12).  On failure,
+// sets why.  Must be called as root.
+static bool
+launcher_sandbox_works(std::string &why)
+{
+	int fds[2];
+	if (pipe(fds) != 0) {
+		formatstr(why, "pipe: %s", strerror(errno));
+		return false;
+	}
+	pid_t pid = fork();
+	if (pid < 0) {
+		formatstr(why, "fork: %s", strerror(errno));
+		close(fds[0]);
+		close(fds[1]);
+		return false;
+	}
+	if (pid == 0) {
+		// Only system calls from here on.
+		close(fds[0]);
+		int result[2] = { 0, 0 };
+		int fd = -1;
+		if (unshare(CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWIPC) != 0) {
+			result[0] = 1;
+		} else if ((fd = vfs_sandbox::fsopen("tmpfs", vfs_sandbox::FSOPEN_CLOEXEC_)) < 0) {
+			result[0] = 2;
+		} else if (vfs_sandbox::mount_setattr(-1, "", AT_EMPTY_PATH, 0) != 0 && errno == ENOSYS) {
+			result[0] = 3;
+		}
+		if (result[0] != 0) {
+			result[1] = errno;
+		}
+		ssize_t ignored = write(fds[1], result, sizeof(result));
+		(void)ignored;
+		_exit(0);
+	}
+	close(fds[1]);
+	int result[2] = { 0, 0 };
+	ssize_t n = full_read(fds[0], result, sizeof(result));
+	close(fds[0]);
+	int status = 0;
+	while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+	}
+	if (n != (ssize_t)sizeof(result)) {
+		why = "the test process failed";
+		return false;
+	}
+	switch (result[0]) {
+	case 0:
+		return true;
+	case 1:
+		formatstr(why, "root cannot create mount, PID, network and IPC namespaces (%s)",
+			strerror(result[1]));
+		return false;
+	case 2:
+		formatstr(why, "root cannot create a tmpfs with fsopen() (%s)", strerror(result[1]));
+		return false;
+	default:
+		why = "the kernel has no mount_setattr() (Linux 5.12 or later has it)";
+		return false;
+	}
+}
+
+// Chooses how virtiofsd, running as uid and gid, is sandboxed: by itself
+// with --sandbox=namespace when uid can create user namespaces, and
+// otherwise by condor_virtiofs_launcher as root (launcher_sandbox).  Logs
+// the choice and why.  Returns false, with why set, if neither works.
+// Must be called as root.
+static bool
+choose_virtiofs_sandbox(uid_t uid, gid_t gid, bool &launcher_sandbox, std::string &why)
+{
+	std::string userns_why;
+	if (unprivileged_namespaces_work(uid, gid, userns_why)) {
+		launcher_sandbox = false;
+		dprintf(D_ALWAYS, "VM volumes: virtiofsd builds its own sandbox in a user namespace "
+			"(uid %u can create user namespaces)\n", (unsigned)uid);
+		return true;
+	}
+	std::string launcher_why;
+	if ( ! launcher_sandbox_works(launcher_why)) {
+		formatstr(why, "virtiofsd cannot be sandboxed: user namespaces are not available (%s), "
+			"and the launcher cannot build the sandbox as root: %s", userns_why.c_str(),
+			launcher_why.c_str());
+		return false;
+	}
+	launcher_sandbox = true;
+	dprintf(D_ALWAYS, "VM volumes: condor_virtiofs_launcher builds virtiofsd's sandbox as root, "
+		"without a user namespace, because user namespaces are not available: %s\n",
+		userns_why.c_str());
+	return true;
+}
+
+// The checks of VirtiofsAvailable(), with virtiofsd's sandbox chosen for
+// uid and gid.
+static bool
+virtiofs_available(const std::string &vm_type, uid_t uid, gid_t gid, bool &launcher_sandbox,
+	std::string &why)
 {
 	if (strcasecmp(vm_type.c_str(), CONDOR_VM_UNIVERSE_KVM) != 0) {
 		why = "the VM type is not kvm";
@@ -556,17 +651,9 @@ VirtiofsAvailable(const std::string &vm_type, std::string &why)
 		}
 	}
 
-	// virtiofsd runs as the job's user with --sandbox=namespace.  Test
-	// as the condor user, or nobody if that is root.
-	uid_t test_uid = get_condor_uid();
-	gid_t test_gid = get_condor_gid();
-	if (test_uid == 0) {
-		test_uid = 65534;
-		test_gid = 65534;
-	}
 	{
 		TemporaryPrivSentry sentry(PRIV_ROOT);
-		if ( ! unprivileged_namespaces_work(test_uid, test_gid, why)) {
+		if ( ! choose_virtiofs_sandbox(uid, gid, launcher_sandbox, why)) {
 			dprintf(D_ALWAYS, "VM volumes are not available: %s\n", why.c_str());
 			return false;
 		}
@@ -593,11 +680,26 @@ VirtiofsAvailable(const std::string &vm_type, std::string &why)
 	return true;
 }
 
+bool
+VirtiofsAvailable(const std::string &vm_type, std::string &why)
+{
+	// virtiofsd runs as the job's user.  Test as the condor user, or
+	// nobody if that is root.
+	uid_t test_uid = get_condor_uid();
+	gid_t test_gid = get_condor_gid();
+	if (test_uid == 0) {
+		test_uid = 65534;
+		test_gid = 65534;
+	}
+	bool launcher_sandbox = false;
+	return virtiofs_available(vm_type, test_uid, test_gid, launcher_sandbox, why);
+}
+
 // Checks each volume and writes its wrapper in dir_fd (the directory dir).
 static bool
 prepare_volumes(const ClassAd &job_ad, const VirtiofsLauncherConfig &cfg, long long count,
 	bool have_guest_uid, unsigned long guest_uid, unsigned long guest_gid,
-	int dir_fd, const std::string &dir, std::string &ad_lines, std::string &err, bool &refused)
+	bool launcher_sandbox, int dir_fd, const std::string &dir, std::string &ad_lines, std::string &err, bool &refused)
 {
 	std::string lines;
 	for (long long i = 0; i < count; ++i) {
@@ -658,6 +760,9 @@ prepare_volumes(const ClassAd &job_ad, const VirtiofsLauncherConfig &cfg, long l
 		if (have_guest_uid) {
 			formatstr_cat(script, " --guest-uid=%lu --guest-gid=%lu", guest_uid, guest_gid);
 		}
+		if (launcher_sandbox) {
+			script += " --launcher-sandbox";
+		}
 		script += " -- \"$@\"\n";
 
 		std::string name;
@@ -671,9 +776,10 @@ prepare_volumes(const ClassAd &job_ad, const VirtiofsLauncherConfig &cfg, long l
 		dprintf(D_FULLDEBUG, "virtiofs %s: %s below %s, through %s\n", tag.c_str(),
 			source.c_str(), base.c_str(), wrapper.c_str());
 	}
-	// Empty when the job chooses the guest user.
+	// Empty when the job chooses the guest user, or when virtiofsd runs
+	// without a user namespace and the launcher maps guest root instead.
 	std::string idmap_uid, idmap_gid;
-	if ( ! have_guest_uid) {
+	if ( ! have_guest_uid && ! launcher_sandbox) {
 		idmap_uid = std::to_string(cfg.job_uid);
 		idmap_gid = std::to_string(cfg.job_gid);
 	}
@@ -701,11 +807,14 @@ PrepareVirtiofsLaunchers(const ClassAd &job_ad, const VirtiofsLauncherConfig &cf
 		return false;
 	}
 
-	if ( ! VirtiofsAvailable(CONDOR_VM_UNIVERSE_KVM, err)) {
-		return false;
-	}
 	if (cfg.job_uid == 0 || cfg.job_gid == 0) {
 		err = "the job's uid and gid are not known, or are root";
+		return false;
+	}
+	// virtiofsd's sandbox, chosen for the job's user.
+	bool launcher_sandbox = false;
+	if ( ! virtiofs_available(CONDOR_VM_UNIVERSE_KVM, cfg.job_uid, cfg.job_gid, launcher_sandbox,
+			err)) {
 		return false;
 	}
 	if (cfg.condor_uid == cfg.job_uid || cfg.condor_gid == cfg.job_gid) {
@@ -758,7 +867,7 @@ PrepareVirtiofsLaunchers(const ClassAd &job_ad, const VirtiofsLauncherConfig &cf
 		return false;
 	}
 	bool ok = prepare_volumes(job_ad, cfg, count, have_guest_uid, guest_uid, guest_gid,
-		dir_fd, dir, ad_lines, err, refused);
+		launcher_sandbox, dir_fd, dir, ad_lines, err, refused);
 	close(dir_fd);
 	return ok;
 }

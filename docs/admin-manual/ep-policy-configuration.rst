@@ -4302,7 +4302,8 @@ The Execution Point needs:
 - virtiofsd 1.13.0 or later (the ``virtiofsd`` package on Enterprise
   Linux), at :macro:`VM_VIRTIOFSD`;
 - the *condor_vm-gahp* running as root;
-- user namespaces that processes without privileges can create.
+- Linux 5.12 or later, unless processes without privileges can create
+  user namespaces.
 
 When all of these hold and :macro:`VM_ENABLE_VOLUMES` is ``True`` (the
 default), the *condor_startd* advertises :ad-attr:`HasVMVolumes` as
@@ -4310,15 +4311,27 @@ default), the *condor_startd* advertises :ad-attr:`HasVMVolumes` as
 and the virtual machine starts as it would without them. To turn volumes
 off, set :macro:`VM_ENABLE_VOLUMES` to ``False``.
 
-virtiofsd runs in a sandbox built from Linux namespaces. The
-*condor_vm-gahp* tests whether a process without privileges can create
-them; if it cannot, the *condor_vm-gahp* log names the sysctl in the
-way. Two sysctls control this:
+virtiofsd runs as the job's user, in a sandbox that holds it to the
+volume's directory. HTCondor prefers the sandbox virtiofsd builds itself
+in a user namespace. Where the job's user cannot create user namespaces,
+:macro:`VM_VIRTIOFS_LAUNCHER` builds the sandbox as root instead, which
+needs Linux 5.12 or later. The *condor_vm-gahp* log says which sandbox
+each job gets and why. To get virtiofsd's own sandbox:
 
 - ``user.max_user_namespaces`` must not be ``0``.
 - On Ubuntu 24.04 and later, ``kernel.apparmor_restrict_unprivileged_userns``
   is ``1`` by default. Set it to ``0``, or give :macro:`VM_VIRTIOFSD` an
   AppArmor profile that allows ``userns``.
+- No seccomp filter may refuse user namespaces to the job's user.
+
+The guest sees the same owners in either sandbox. With the launcher's
+sandbox:
+
+- Guest root cannot read or write a file of the job's user whose
+  permissions deny the job's user, until it changes them.
+- A guest user that cannot create files gets ``EPERM`` instead of
+  ``EINVAL``.
+- A virtiofsd taken over by the guest can read ``/usr``.
 
 The *condor_starter* shares the job's scratch directory under the tag
 ``scratch``, unless the job sets ``VMScratchExport`` to ``false``; the

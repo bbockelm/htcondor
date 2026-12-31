@@ -36,9 +36,11 @@
   :macro:`VM_VOLUME_DIR_xxx` define. The *condor_startd* advertises
   :ad-attr:`HasVMVolumes` when the Execution Point supports this: it
   needs libvirt 11.0.0 or later and virtiofsd, which runs as the job's
-  user. The guest's memory is then backed by a shared ``memfd`` memory
-  file. The new configuration variable :macro:`VM_ENABLE_VOLUMES` turns
-  this off, and a job can set ``VMScratchExport = false`` to keep its
+  user, in a user namespace where it can create one and otherwise in a
+  sandbox that *condor_virtiofs_launcher* builds as root. The guest's
+  memory is then backed by a shared ``memfd`` memory file. The new
+  configuration variable :macro:`VM_ENABLE_VOLUMES` turns this off, and
+  a job can set ``VMScratchExport = false`` to keep its
   scratch directory from being shared.
   :jira:`4180`
 

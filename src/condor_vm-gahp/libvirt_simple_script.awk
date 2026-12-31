@@ -246,7 +246,9 @@ function vfs_fail(msg)
 # vfs_tag[], vfs_source[] and vfs_ro[], and the wrapper the VM GAHP wrote
 # for each, which libvirt runs in place of virtiofsd, into vfs_binary[].
 # Sets vfs_count, and vfs_idmap_uid and vfs_idmap_gid when guest root
-# reads and writes as the job's user.  Exits on any error.
+# reads and writes as the job's user through libvirt's <idmap> (the VM
+# GAHP leaves them empty when the launcher maps guest root instead, as it
+# does without user namespaces).  Exits on any error.
 function virtiofs_prepare(    i)
 {
     vfs_count = job_attr("VM_VOLUME_COUNT")

@@ -38,8 +38,10 @@ struct VirtiofsLauncherConfig {
 // Whether this VM GAHP can export directories to vm_type guests over
 // virtiofs: vm_type is kvm, VM_ENABLE_VOLUMES is true, the VM GAHP can
 // switch to the job's user, VM_VIRTIOFSD and VM_VIRTIOFS_LAUNCHER are
-// executable, a process without privileges can create user namespaces,
-// and libvirt is 11.0.0 or later.  If not, says why in why.
+// executable, virtiofsd can be sandboxed, and libvirt is 11.0.0 or
+// later.  virtiofsd sandboxes itself in a user namespace where a process
+// without privileges can create one; otherwise VM_VIRTIOFS_LAUNCHER
+// builds the sandbox as root.  If not available, says why in why.
 bool VirtiofsAvailable(const std::string &vm_type, std::string &why);
 
 // For the directories the starter exports to a kvm guest over virtiofs
@@ -50,8 +52,12 @@ bool VirtiofsAvailable(const std::string &vm_type, std::string &why);
 // about them:
 //
 //   VMPARAM_VM_Volume_<i>_Launcher  the wrapper for volume i
-//   VMPARAM_VM_Volume_Idmap_UID     the uid and gid guest root maps to,
-//   VMPARAM_VM_Volume_Idmap_GID     or "" if the job sets VMVolumeGuestUID
+//   VMPARAM_VM_Volume_Idmap_UID     the uid and gid guest root maps to
+//   VMPARAM_VM_Volume_Idmap_GID     through libvirt's <idmap>, or "" if
+//                                   the job sets VMVolumeGuestUID or the
+//                                   job's user cannot create user
+//                                   namespaces (then the launcher maps
+//                                   guest root, with --launcher-sandbox)
 //
 // The wrappers go in virtiofs/, a directory that belongs to root and
 // that only root can write, made in the htcondor/ directory beside the

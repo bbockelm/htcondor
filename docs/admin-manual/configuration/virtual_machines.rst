@@ -152,7 +152,8 @@ machine within the pool. They specify items related to the
     - libvirt is version 11.0.0 or later.
     - :macro:`VM_VIRTIOFSD` and :macro:`VM_VIRTIOFS_LAUNCHER` are
       installed.
-    - Processes without privileges can create user namespaces.
+    - The kernel is Linux 5.12 or later, unless processes without
+      privileges can create user namespaces.
 
     See :ref:`admin-manual/ep-policy-configuration:sharing host directories with kvm guests`.
 
@@ -205,7 +206,8 @@ machine within the pool. They specify items related to the
 :macro-def:`VM_VIRTIOFS_LAUNCHER[Virtual Machines]`
     The program libvirt runs in place of virtiofsd for each volume. It
     checks the volume's directory and runs :macro:`VM_VIRTIOFSD` as
-    the job's user. The default is
+    the job's user, in a sandbox it builds as root if the job's user
+    cannot create user namespaces. The default is
     ``$(LIBEXEC)/condor_virtiofs_launcher``.
 
 The following configuration variables are specific to the Xen virtual

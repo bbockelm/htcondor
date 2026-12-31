@@ -59,6 +59,7 @@ void vm_gahp_classad_lines(const ClassAd &job_ad, const ClassAd &starter_attrs,
 //
 //   --uid=U --gid=G --base=DIR --virtiofsd=PATH
 //   [--trusted-uid=C --trusted-gid=D] [--guest-uid=N [--guest-gid=M]]
+//   [--launcher-sandbox]
 //   -- <virtiofsd arguments from libvirt>
 struct VirtiofsLauncherArgs {
 	unsigned long uid = 0;
@@ -71,10 +72,15 @@ struct VirtiofsLauncherArgs {
 	bool have_guest = false;
 	unsigned long guest_uid = 0;
 	unsigned long guest_gid = 0;
+	// The launcher builds virtiofsd's sandbox as root and runs virtiofsd
+	// with --sandbox=none, for hosts where processes without privileges
+	// cannot create user namespaces.
+	bool launcher_sandbox = false;
 	// The virtiofsd command line: virtiofsd itself, the arguments from
 	// libvirt, and the --translate-uid/--translate-gid arguments for
-	// guest_uid and guest_gid.  The entry at shared_dir_at is left empty
-	// for the --shared-dir argument.
+	// guest_uid and guest_gid (with launcher_sandbox, also for guest
+	// root and for the host's other ids, and --sandbox=none).  The entry
+	// at shared_dir_at is left empty for the --shared-dir argument.
 	std::vector<std::string> virtiofsd_args;
 	std::string shared_dir;
 	size_t shared_dir_at = 0;
@@ -85,7 +91,9 @@ struct VirtiofsLauncherArgs {
 // Parses the launcher's arguments (argv[0] is the program).  Returns 0 on
 // success, 2 for a usage error, or 1 for arguments the launcher refuses
 // (uid or gid 0, the trusted ids equal to the job's, a virtiofsd sandbox
-// other than namespace, -o options, no --shared-dir), with err set.
+// from libvirt other than namespace, -o options, no --shared-dir, and
+// with --launcher-sandbox, --uid-map and --gid-map), with err set.  The launcher picks virtiofsd's sandbox:
+// --sandbox=namespace, or --sandbox=none with --launcher-sandbox.
 int parse_virtiofs_launcher_args(int argc, const char *const argv[],
 	VirtiofsLauncherArgs &args, std::string &err);
 
@@ -94,5 +102,18 @@ int parse_virtiofs_launcher_args(int argc, const char *const argv[],
 // --translate-uid or --translate-gid.
 void add_virtiofs_translation(std::vector<std::string> &args, const char *opt,
 	unsigned long n, unsigned long h);
+
+// Appends the virtiofsd arguments with which, without a user namespace,
+// guest id 0 reads and writes as host id h and other guest ids can create
+// nothing, as with a user namespace that maps only 0 to h.  opt is
+// --translate-uid or --translate-gid.
+void add_virtiofs_root_translation(std::vector<std::string> &args, const char *opt,
+	unsigned long h);
+
+// Appends the virtiofsd arguments with which the guest sees host ids
+// other than h as 65534, as it does with a user namespace in which only
+// h is mapped.  opt is --translate-uid or --translate-gid.
+void add_virtiofs_host_squash(std::vector<std::string> &args, const char *opt,
+	unsigned long h);
 
 #endif /* VM_UNIV_UTILS_H */

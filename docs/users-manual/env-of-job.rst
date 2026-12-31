@@ -725,8 +725,9 @@ example, for a job that belongs to ``alice``:
 - Other guest users see the same owners and can read what the file
   permissions allow them to read, but cannot create files. An attempt
   fails with ``EACCES`` (permission denied) where the guest's
-  permissions forbid it, and with ``EINVAL`` (invalid argument)
-  elsewhere, even in a directory with mode ``0777``.
+  permissions forbid it, and elsewhere, even in a directory with mode
+  ``0777``, with ``EINVAL`` (invalid argument), or ``EPERM`` (operation
+  not permitted) on an Execution Point without user namespaces.
 
 A job can map another guest uid, and optionally a gid (which defaults to
 the uid), to the job's user:

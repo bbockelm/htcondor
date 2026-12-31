@@ -75,6 +75,43 @@ static bool test_launcher_args() {
 			"--translate-gid squash-guest:6:1001:4294967289" },
 		{ "trusted ids", { IDS, "--trusted-uid=99", "--trusted-gid=98", "--", "--fd=3", "--shared-dir=/b" },
 			"0 /v --fd=3 [/b]" },
+		{ "launcher sandbox, guest root", { IDS, "--launcher-sandbox", "--", "--fd=3", "--shared-dir", "/b/x" },
+			"0 /v --fd=3 [/b/x] --sandbox=none "
+			"--translate-uid map:0:1000:1 --translate-uid squash-guest:1:65534:4294967294 "
+			"--translate-gid map:0:1001:1 --translate-gid squash-guest:1:65534:4294967294 "
+			"--translate-uid squash-host:0:65534:1000 --translate-uid squash-host:1001:65534:4294966294 "
+			"--translate-gid squash-host:0:65534:1001 --translate-gid squash-host:1002:65534:4294966293" },
+		{ "launcher sandbox, libvirt's sandbox namespace", { IDS, "--launcher-sandbox", "--",
+			"--fd=3", "--sandbox", "namespace", "--shared-dir=/b" },
+			"0 /v --fd=3 [/b] --sandbox=none "
+			"--translate-uid map:0:1000:1 --translate-uid squash-guest:1:65534:4294967294 "
+			"--translate-gid map:0:1001:1 --translate-gid squash-guest:1:65534:4294967294 "
+			"--translate-uid squash-host:0:65534:1000 --translate-uid squash-host:1001:65534:4294966294 "
+			"--translate-gid squash-host:0:65534:1001 --translate-gid squash-host:1002:65534:4294966293" },
+		{ "launcher sandbox, guest uid 2000", { IDS, "--launcher-sandbox", "--guest-uid=2000", "--",
+			"--fd=3", "--shared-dir=/b" },
+			"0 /v --fd=3 [/b] --sandbox=none "
+			"--translate-uid squash-guest:0:1000:2000 --translate-uid map:2000:1000:1 "
+			"--translate-uid squash-guest:2001:1000:4294965294 "
+			"--translate-gid squash-guest:0:1001:2000 --translate-gid map:2000:1001:1 "
+			"--translate-gid squash-guest:2001:1001:4294965294 "
+			"--translate-uid squash-host:0:65534:1000 --translate-uid squash-host:1001:65534:4294966294 "
+			"--translate-gid squash-host:0:65534:1001 --translate-gid squash-host:1002:65534:4294966293" },
+		{ "launcher sandbox, job uid 65534", { "--uid=65534", "--gid=65534", "--base=/b", "--virtiofsd=/v",
+			"--launcher-sandbox", "--", "--fd=3", "--shared-dir=/b" },
+			"0 /v --fd=3 [/b] --sandbox=none "
+			"--translate-uid map:0:65534:1 --translate-uid squash-guest:1:65533:4294967294 "
+			"--translate-gid map:0:65534:1 --translate-gid squash-guest:1:65533:4294967294 "
+			"--translate-uid squash-host:0:65534:65534 --translate-uid squash-host:65535:65534:4294901760 "
+			"--translate-gid squash-host:0:65534:65534 --translate-gid squash-host:65535:65534:4294901760" },
+		{ "launcher sandbox, capabilities query", { IDS, "--launcher-sandbox", "--", "--print-capabilities" },
+			"0 /v --print-capabilities" },
+		{ "launcher sandbox, uid map", { IDS, "--launcher-sandbox", "--", "--fd=3", "--shared-dir=/b",
+			"--uid-map=:0:1000:1:" }, "1" },
+		{ "launcher sandbox, gid map", { IDS, "--launcher-sandbox", "--", "--fd=3", "--shared-dir=/b",
+			"--gid-map", ":0:1001:1:" }, "1" },
+		{ "launcher sandbox, sandbox none", { IDS, "--launcher-sandbox", "--", "--fd=3", "--sandbox=none",
+			"--shared-dir=/b" }, "1" },
 		{ "uid 0", { "--uid=0", "--gid=1001", "--base=/b", "--virtiofsd=/v", "--", "--shared-dir=/b" }, "1" },
 		{ "gid 0", { "--uid=1000", "--gid=0", "--base=/b", "--virtiofsd=/v", "--", "--shared-dir=/b" }, "1" },
 		{ "trusted uid is the job's", { IDS, "--trusted-uid=1000", "--trusted-gid=98", "--", "--shared-dir=/b" }, "1" },

@@ -269,6 +269,40 @@ add_virtiofs_translation(std::vector<std::string> &args, const char *opt,
 	}
 }
 
+// A host id that virtiofsd, running as h without capabilities, cannot
+// switch to, so that a request mapped to it fails.
+static unsigned long
+virtiofs_unusable_id(unsigned long h)
+{
+	return h == 65534 ? 65533 : 65534;
+}
+
+void
+add_virtiofs_root_translation(std::vector<std::string> &args, const char *opt,
+	unsigned long h)
+{
+	args.emplace_back(opt);
+	args.emplace_back("map:0:" + std::to_string(h) + ":1");
+	args.emplace_back(opt);
+	args.emplace_back("squash-guest:1:" + std::to_string(virtiofs_unusable_id(h)) + ":4294967294");
+}
+
+void
+add_virtiofs_host_squash(std::vector<std::string> &args, const char *opt,
+	unsigned long h)
+{
+	const unsigned long long last = 4294967295ULL;
+	if (h > 0) {
+		args.emplace_back(opt);
+		args.emplace_back("squash-host:0:65534:" + std::to_string(h));
+	}
+	if ((unsigned long long)h + 1 < last) {
+		args.emplace_back(opt);
+		args.emplace_back("squash-host:" + std::to_string(h + 1) + ":65534:" +
+			std::to_string(last - ((unsigned long long)h + 1)));
+	}
+}
+
 int
 parse_virtiofs_launcher_args(int argc, const char *const argv[],
 	VirtiofsLauncherArgs &args, std::string &err)
@@ -301,6 +335,8 @@ parse_virtiofs_launcher_args(int argc, const char *const argv[],
 			args.base = val;
 		} else if (virtiofs_arg_value(arg, "--virtiofsd=", val)) {
 			args.virtiofsd = val;
+		} else if (strcmp(arg, "--launcher-sandbox") == 0) {
+			args.launcher_sandbox = true;
 		} else {
 			ok = false;
 		}
@@ -359,11 +395,19 @@ parse_virtiofs_launcher_args(int argc, const char *const argv[],
 				}
 				val = argv[++i];
 			}
+			// libvirt asks for namespace; the launcher picks the
+			// sandbox, so nothing else is accepted from it.
 			if (strcmp(val, "namespace") != 0) {
 				formatstr(err, "refusing virtiofsd sandbox %s", val);
 				return 1;
 			}
-			args.virtiofsd_args.emplace_back("--sandbox=namespace");
+			if ( ! args.launcher_sandbox) {
+				args.virtiofsd_args.emplace_back("--sandbox=namespace");
+			}
+		} else if (args.launcher_sandbox &&
+			(strncmp(arg, "--uid-map", 9) == 0 || strncmp(arg, "--gid-map", 9) == 0)) {
+			formatstr(err, "refusing virtiofsd argument %s without a user namespace", arg);
+			return 1;
 		} else if (strncmp(arg, "-o", 2) == 0) {
 			formatstr(err, "refusing virtiofsd argument %s", arg);
 			return 1;
@@ -376,9 +420,22 @@ parse_virtiofs_launcher_args(int argc, const char *const argv[],
 		err = "no --shared-dir";
 		return 1;
 	}
-	if (args.have_guest && ! args.query) {
+	if (args.query) {
+		return 0;
+	}
+	if (args.launcher_sandbox) {
+		args.virtiofsd_args.emplace_back("--sandbox=none");
+	}
+	if (args.have_guest) {
 		add_virtiofs_translation(args.virtiofsd_args, "--translate-uid", args.guest_uid, args.uid);
 		add_virtiofs_translation(args.virtiofsd_args, "--translate-gid", args.guest_gid, args.gid);
+	} else if (args.launcher_sandbox) {
+		add_virtiofs_root_translation(args.virtiofsd_args, "--translate-uid", args.uid);
+		add_virtiofs_root_translation(args.virtiofsd_args, "--translate-gid", args.gid);
+	}
+	if (args.launcher_sandbox) {
+		add_virtiofs_host_squash(args.virtiofsd_args, "--translate-uid", args.uid);
+		add_virtiofs_host_squash(args.virtiofsd_args, "--translate-gid", args.gid);
 	}
 	return 0;
 }
