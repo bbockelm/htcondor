@@ -40,7 +40,9 @@ std::string JsonQuote(std::string_view s);
 
 // A starter that gets plugin volumes for a VM job lists them in this
 // file, relative to its slot directory (EXECUTE/dir_<pid>), one per line
-// as "<driver> <volume name> <mount id>", until it has removed them.
+// as "<driver> <volume name> <mount id> <tag> <job uid> <state>", until
+// it has removed them.  The state is "mounted" (the volume may be
+// mounted) or "unmounted".
 extern const char * const VM_PLUGIN_VOLUMES_RECORD;
 
 // In the same directory, the lock file of the volume for a guest's tag
@@ -54,7 +56,16 @@ struct PluginVolumeRecord {
 	std::string driver;
 	std::string name;
 	std::string id;
+	std::string tag;
+	unsigned long uid{0};
+	bool unmounted{false};
 };
+
+// The text of a record of vols.
+std::string FormatPluginVolumeRecord(const std::vector<PluginVolumeRecord> &vols);
+
+// Parses one line of a record.  Returns false if it is not valid.
+bool ParsePluginVolumeRecordLine(const std::string &line, PluginVolumeRecord &rec);
 
 #if !defined(WIN32)
 
@@ -100,27 +111,58 @@ private:
 	int m_timeout;
 };
 
-// Takes an exclusive lock on lock_fd, a volume's lock file.  If other
-// processes hold the file's lock, kills (SIGKILL) every other process
-// that has the file open, and waits up to wait_secs for the lock.  On
-// failure, sets err.  Must be called as root to kill other users'
-// processes.
-bool LockOutVolumeUsers(int lock_fd, int wait_secs, std::string &err);
+// Takes an exclusive lock on lock_fd, the lock file of the volume for
+// tag.  If other processes hold the file's lock, kills (SIGKILL) every
+// process whose user ids are all job_uid and that has a file of that name
+// open, and waits up to wait_secs for the lock.  It reads only /proc, and
+// does not look at the files that the processes have open.  On failure,
+// sets err.  Must be called as root.
+bool LockOutVolumeUsers(int lock_fd, const std::string &tag, unsigned long job_uid,
+	int wait_secs, std::string &err);
 
 // Replaces the record in directory dir_fd (owned by root, writable only
-// by root) with vols.  Must be called as root.
+// by root) with vols, or removes it if vols is empty.  Must be called as
+// root.
 bool WritePluginVolumeRecord(int dir_fd, const std::vector<PluginVolumeRecord> &vols,
 	std::string &err);
 
-// Unmounts and removes the volumes in the record below slot_dir, if
-// there is one, and removes the record.  First, it locks out (see
-// LockOutVolumeUsers) the processes that still serve the volumes.  A record that root does not own
-// is ignored.  Each call to a plugin has timeout seconds.  For the
-// condor_startd, when it cleans up after a starter that did not.
-void CleanupPluginVolumeRecord(const std::string &slot_dir, int timeout,
-	const VolumePluginPaths &paths = VolumePluginPaths());
+// Opens <slot_dir>/htcondor/vm-volumes, the directory of the record, if
+// <slot_dir>/htcondor and every directory above it can be changed only by
+// root and trusted_uid (or groups root and trusted_gid), and vm-volumes is
+// a directory that root owns and only root can write.  Returns -1 if it
+// does not exist or is not such a directory (err says which, or is empty
+// if it does not exist).  Must be called as root.
+int OpenPluginVolumeDir(const std::string &slot_dir, uid_t trusted_uid, gid_t trusted_gid,
+	std::string &err);
+
+// Whether slot_dir has a record (see OpenPluginVolumeDir()).
+bool HasPluginVolumeRecord(const std::string &slot_dir, uid_t trusted_uid, gid_t trusted_gid);
+
+// For each volume in the record below slot_dir, if there is one: locks
+// out (see LockOutVolumeUsers) the processes that still serve it, then
+// unmounts and removes it.  A volume that cannot be locked out is not
+// unmounted, and a volume that cannot be unmounted is not removed; both
+// stay in the record, with their lock files, as does a volume whose
+// removal failed.  The record is removed when no volume is left.  Each
+// call to a plugin has timeout seconds.  Returns false if volumes are
+// left.  Must be called as root.
+bool CleanupPluginVolumeRecord(const std::string &slot_dir, uid_t trusted_uid,
+	gid_t trusted_gid, int timeout, const VolumePluginPaths &paths = VolumePluginPaths());
+
+// condor_virtiofs_launcher --cleanup-plugin-volumes=SLOT_DIR
+//     --trusted-uid=C --trusted-gid=D --timeout=SECONDS
+// which the condor_startd runs as root: CleanupPluginVolumeRecord() for
+// SLOT_DIR, C and D, with SECONDS for each call to a plugin.  Takes the
+// arguments from argv[1], and returns the exit status: 0 if no volume is
+// left, 3 if some are, and 2 (with a message, prefixed with me, on
+// stderr) for bad arguments or if not run as root.
+int CleanupPluginVolumesCommand(int argc, char *argv[], const char *me);
 
 #endif // !WIN32
+
+// Removes everything in slot_dir except htcondor/vm-volumes, which holds
+// the record of volumes that are left.  Runs as root.
+bool RemoveSlotDirExceptPluginVolumes(const std::string &slot_dir);
 
 } // namespace htcondor
 

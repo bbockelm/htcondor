@@ -222,6 +222,8 @@ private:
 		std::string reply = "{}";
 		if (method == "VolumeDriver.Mount") {
 			reply = "{\"Mountpoint\":\"/run/fake/mnt\",\"Err\":\"\"}";
+		} else if (method == "VolumeDriver.Unmount" && body.find("\"Name\":\"busy\"") != std::string::npos) {
+			reply = "{\"Err\":\"volume busy is in use\"}";
 		}
 		int status = 200;
 		switch (m_mode.load()) {
@@ -407,6 +409,58 @@ static bool test_find_plugin() {
 }
 
 //------------------------------------------------------------------------------------
+static bool test_record_lines() {
+	emit_test("FormatPluginVolumeRecord() and ParsePluginVolumeRecordLine()");
+	std::vector<PluginVolumeRecord> recs(2);
+	recs[0] = { "fake", "v1", "id-1", "t1", 4242, false };
+	recs[1] = { "fake", "v2", "id-2", "t2", 4243, true };
+	std::string text = FormatPluginVolumeRecord(recs);
+	std::string expected_text = "fake v1 id-1 t1 4242 mounted\nfake v2 id-2 t2 4243 unmounted\n";
+	std::string actual;
+	PluginVolumeRecord rec;
+	for (const char *line: { "fake v1 id-1 t1 4242 mounted", "fake v2 id-2 t2 4243 unmounted",
+			"fake v1 id-1 t1 4242", "fake v1 id-1 t1 0 mounted", "fake v1 id-1 t1 -1 mounted",
+			"fake v1 id-1 t/1 4242 mounted", "fake v1 id-1 .. 4242 mounted", "fake v1 id-1 t@1 4242 mounted",
+			"fake v1 id-1 t1 4242 gone", "../x v1 id-1 t1 4242 mounted" }) {
+		actual += ParsePluginVolumeRecordLine(line, rec) ? 'T' : 'F';
+	}
+	ParsePluginVolumeRecordLine("fake v2 id-2 t2 4243 unmounted", rec);
+	bool fields = rec.driver == "fake" && rec.name == "v2" && rec.id == "id-2" && rec.tag == "t2" &&
+		rec.uid == 4243 && rec.unmounted;
+
+	emit_input_header();
+	emit_param("lines", "two good; then no state, uid 0, uid -1, tag t/1, tag .., tag t@1, state gone, driver ../x");
+	emit_output_expected_header();
+	emit_retval("TTFFFFFFFF, fields read, text %s", expected_text.c_str());
+	emit_output_actual_header();
+	emit_retval("%s, fields %s, text %s", actual.c_str(), fields ? "read" : "wrong", text.c_str());
+	if (actual != "TTFFFFFFFF" || ! fields || text != expected_text) { FAIL; }
+	PASS;
+}
+
+static bool
+put_file(const std::string &path, const std::string &text, mode_t mode)
+{
+	int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+	if (fd < 0) { return false; }
+	bool ok = write(fd, text.data(), text.size()) == (ssize_t)text.size();
+	return close(fd) == 0 && ok;
+}
+
+static std::string
+get_file(const std::string &path)
+{
+	std::string text;
+	FILE *f = fopen(path.c_str(), "r");
+	if ( ! f) { return "(none)"; }
+	char buf[4096];
+	size_t n;
+	while ((n = fread(buf, 1, sizeof(buf), f)) > 0) { text.append(buf, n); }
+	fclose(f);
+	return text;
+}
+
+//------------------------------------------------------------------------------------
 static bool test_record_cleanup() {
 	emit_test("WritePluginVolumeRecord() and CleanupPluginVolumeRecord()");
 	if (getuid() != 0) {
@@ -424,64 +478,136 @@ static bool test_record_cleanup() {
 	if ( ! plugin.ok()) { FAIL; }
 	int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY);
 	std::string err;
-	std::vector<PluginVolumeRecord> recs = {
-		{ "fake", "v1", "id-1" }, { "fake", "v2", "id-2" }, { "gone", "v3", "id-3" } };
+	std::vector<PluginVolumeRecord> recs(5);
+	recs[0] = { "fake", "v1", "id-1", "t1", 4242, false };
+	recs[1] = { "fake", "v2", "id-2", "t2", 4242, true };
+	recs[2] = { "gone", "v3", "id-3", "t3", 4242, false };
+	recs[3] = { "fake", "v4", "id-4", "t4", 4242, false };
+	recs[4] = { "fake", "busy", "id-5", "t5", 4242, false };
 	bool wrote = dfd >= 0 && WritePluginVolumeRecord(dfd, recs, err);
 	if (dfd >= 0) { close(dfd); }
+	// t1: a free lock; t4: a lock file that is not root's, so v4 is not
+	// locked out; t5: a free lock, but the plugin fails the Unmount.
+	wrote = wrote && put_file(dir + "/lock@t1", "", 0600) && put_file(dir + "/lock@t4", "", 0600) &&
+		chown((dir + "/lock@t4").c_str(), 4242, 4242) == 0 && put_file(dir + "/lock@t5", "", 0600) &&
+		mkdir((dir + "/t1").c_str(), 0755) == 0 && mkdir((dir + "/t1/t1").c_str(), 0755) == 0;
 	if ( ! wrote) { FAIL; }
 
 	VolumePluginPaths paths;
 	paths.sockets = top + "/run";
 	paths.specs = {};
-	CleanupPluginVolumeRecord(top, 1, paths);
+	bool none_left = CleanupPluginVolumeRecord(top, 0, 0, 1, paths);
 	std::vector<std::string> reqs = plugin.requests();
 	std::string actual;
 	for (const auto &r: reqs) {
-		actual += r.substr(0, r.find(' ')) + ";";
+		size_t at = r.find("\"Name\":\"") + 8;
+		actual += r.substr(0, r.find(' ')) + " " + r.substr(at, r.find('"', at) - at) + ";";
 	}
+	std::string left = get_file(dir + "/plugin-volumes");
 	struct stat st;
-	bool kept = stat((dir + "/plugin-volumes").c_str(), &st) == 0;
+	std::string files;
+	files += stat((dir + "/lock@t1").c_str(), &st) == 0 ? "lock@t1 " : "";
+	files += stat((dir + "/t1").c_str(), &st) == 0 ? "t1 " : "";
+	files += stat((dir + "/lock@t4").c_str(), &st) == 0 ? "lock@t4 " : "";
+	files += stat((dir + "/lock@t5").c_str(), &st) == 0 ? "lock@t5 " : "";
+
+	// A vm-volumes that is a symbolic link, and an htcondor directory
+	// that others can write, are ignored.
+	std::string other = top + "/other";
+	bool ignored = mkdir(other.c_str(), 0755) == 0 && mkdir((other + "/htcondor").c_str(), 0755) == 0 &&
+		symlink(dir.c_str(), (other + "/htcondor/vm-volumes").c_str()) == 0 &&
+		CleanupPluginVolumeRecord(other, 0, 0, 1, paths);
+	unlink((other + "/htcondor/vm-volumes").c_str());
+	ignored = ignored && chmod((top + "/htcondor").c_str(), 0777) == 0 &&
+		CleanupPluginVolumeRecord(top, 0, 0, 1, paths) && ! HasPluginVolumeRecord(top, 0, 0);
+	chmod((top + "/htcondor").c_str(), 0755);
+	ignored = ignored && plugin.requests().size() == reqs.size() && HasPluginVolumeRecord(top, 0, 0);
 
 	emit_input_header();
-	emit_param("record", "fake v1, fake v2, gone v3 (no such plugin)");
+	emit_param("record", "fake v1 (free lock), fake v2 (unmounted), gone v3 (no such plugin), "
+		"fake v4 (lock not root's), fake busy (Unmount fails)");
 	emit_output_expected_header();
-	std::string expected = "VolumeDriver.Unmount;VolumeDriver.Remove;VolumeDriver.Unmount;VolumeDriver.Remove;";
-	emit_retval("%s, record kept", expected.c_str());
+	std::string expected = "VolumeDriver.Unmount v1;VolumeDriver.Remove v1;VolumeDriver.Remove v2;"
+		"VolumeDriver.Unmount busy;";
+	std::string expected_left = "gone v3 id-3 t3 4242 mounted\nfake v4 id-4 t4 4242 mounted\n"
+		"fake busy id-5 t5 4242 mounted\n";
+	std::string expected_files = "lock@t4 lock@t5 ";
+	emit_retval("%s volumes left: %s files: %s; others ignored", expected.c_str(), expected_left.c_str(),
+		expected_files.c_str());
 	emit_output_actual_header();
-	emit_retval("%s, record %s", actual.c_str(), kept ? "kept" : "removed");
+	emit_retval("%s volumes %s: %s files: %s; others %s", actual.c_str(), none_left ? "not left" : "left",
+		left.c_str(), files.c_str(), ignored ? "ignored" : "not ignored");
 
-	unlink((dir + "/plugin-volumes").c_str());
+	for (const char *f: { "/plugin-volumes", "/lock@t1", "/lock@t4", "/lock@t5", "/t1/t1", "/t1" }) {
+		unlink((dir + f).c_str());
+		rmdir((dir + f).c_str());
+	}
 	rmdir(dir.c_str());
 	rmdir((top + "/htcondor").c_str());
+	rmdir((other + "/htcondor").c_str());
+	rmdir(other.c_str());
 	rmdir((top + "/run").c_str());
 	rmdir(top.c_str());
-	if (actual != expected || ! kept) { FAIL; }
+	if (actual != expected || none_left || left != expected_left || files != expected_files || ! ignored) { FAIL; }
+	PASS;
+}
+
+//------------------------------------------------------------------------------------
+static bool test_cleanup_command() {
+	emit_test("CleanupPluginVolumesCommand() checks its arguments");
+	std::string top = make_temp_dir();
+	if (top.empty()) { FAIL; }
+	std::string slot = "--cleanup-plugin-volumes=" + top;
+	std::vector<std::vector<std::string>> cases = {
+		{ slot, "--trusted-uid=0", "--trusted-gid=0", "--timeout=1" },
+		{ slot, "--trusted-uid=0", "--trusted-gid=0" },
+		{ "--cleanup-plugin-volumes=rel", "--trusted-uid=0", "--trusted-gid=0", "--timeout=1" },
+		{ slot, "--trusted-uid=-1", "--trusted-gid=0", "--timeout=1" },
+		{ slot, "--trusted-uid=0", "--trusted-gid=0", "--timeout=0" },
+		{ slot, "--trusted-uid=0", "--trusted-gid=0", "--timeout=1", "--other=1" },
+		{ slot, "--trusted-uid=0", "--trusted-gid=0", "--timeout=1", slot },
+	};
+	std::string actual;
+	for (auto &c: cases) {
+		std::vector<char *> argv;
+		std::string me = "test";
+		argv.push_back(me.data());
+		for (auto &a: c) { argv.push_back(a.data()); }
+		argv.push_back(nullptr);
+		actual += std::to_string(CleanupPluginVolumesCommand((int)argv.size() - 1, argv.data(), "test"));
+	}
+	rmdir(top.c_str());
+	// With no record, the first is 0 as root and 2 otherwise.
+	std::string expected = std::string(getuid() == 0 ? "0" : "2") + "222222";
+	emit_input_header();
+	emit_param("arguments", "good (no record); no --timeout; relative directory; uid -1; timeout 0; "
+		"an unknown option; the directory twice");
+	emit_output_expected_header();
+	emit_retval("%s", expected.c_str());
+	emit_output_actual_header();
+	emit_retval("%s", actual.c_str());
+	if (actual != expected) { FAIL; }
 	PASS;
 }
 
 #if defined(LINUX)
 //------------------------------------------------------------------------------------
-static bool test_lockout() {
-	emit_test("LockOutVolumeUsers() kills the processes that hold a volume's lock");
-	std::string top = make_temp_dir();
-	if (top.empty()) { FAIL; }
-	std::string lock = top + "/" + PluginVolumeLockName("tag");
-	int fd = open(lock.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-	if (fd < 0) { FAIL; }
-
-	// Free: locked at once.
-	std::string err;
-	bool free_ok = LockOutVolumeUsers(fd, 1, err);
-	flock(fd, LOCK_UN);
-
-	// Held by a child, as virtiofsd holds it, and by its own child.
+// Forks a child that opens lock, takes a shared lock on it, switches to
+// uid (if this process is root), and forks a grandchild that keeps it
+// open too, in a process group of their own.  Returns the child's pid
+// once both are ready, or -1.
+static pid_t
+hold_lock(const std::string &lock, uid_t uid)
+{
 	int ready[2];
-	if (pipe(ready) != 0) { FAIL; }
+	if (pipe(ready) != 0) { return -1; }
 	pid_t child = fork();
 	if (child == 0) {
 		close(ready[0]);
+		setpgid(0, 0);
 		int cfd = open(lock.c_str(), O_RDONLY);
 		if (cfd < 0 || flock(cfd, LOCK_SH) != 0) { _exit(1); }
+		if (getuid() == 0 && (setresgid(uid, uid, uid) != 0 || setresuid(uid, uid, uid) != 0)) { _exit(1); }
 		if (fork() == 0) {
 			if (write(ready[1], "x", 1) != 1) { _exit(1); }
 			pause();
@@ -494,26 +620,63 @@ static bool test_lockout() {
 	char c;
 	bool started = child > 0 && read(ready[0], &c, 1) == 1;
 	close(ready[0]);
-	bool held = started && flock(fd, LOCK_EX | LOCK_NB) != 0;
+	if ( ! started && child > 0) {
+		kill(child, SIGKILL);
+		waitpid(child, nullptr, 0);
+		return -1;
+	}
+	return child;
+}
+
+static bool test_lockout() {
+	emit_test("LockOutVolumeUsers() kills the job's processes that hold a volume's lock");
+	std::string top = make_temp_dir();
+	if (top.empty()) { FAIL; }
+	std::string lock = top + "/" + PluginVolumeLockName("tag");
+	int fd = open(lock.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+	if (fd < 0) { FAIL; }
+	uid_t job_uid = getuid() == 0 ? 4242 : getuid();
+
+	// Free: locked at once.
+	std::string err;
+	bool free_ok = LockOutVolumeUsers(fd, "tag", job_uid, 1, err);
+	flock(fd, LOCK_UN);
+
+	// Held by a child of the job's user, as virtiofsd holds it, and by
+	// its own child.
+	pid_t child = hold_lock(lock, job_uid);
+	bool held = child > 0 && flock(fd, LOCK_EX | LOCK_NB) != 0;
 	err.clear();
-	bool held_ok = started && LockOutVolumeUsers(fd, 5, err);
+	bool held_ok = child > 0 && LockOutVolumeUsers(fd, "tag", job_uid, 5, err);
 	int status = 0;
 	bool killed = child > 0 && waitpid(child, &status, 0) == child &&
 		WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+	flock(fd, LOCK_UN);
+
+	// Held by another user's process: not killed, so not locked.
+	child = hold_lock(lock, job_uid);
+	std::string other_err;
+	bool other_ok = child > 0 && LockOutVolumeUsers(fd, "tag", job_uid + 1, 1, other_err);
+	bool alive = child > 0 && waitpid(child, &status, WNOHANG) == 0;
+	if (child > 0) {
+		kill(-child, SIGKILL);
+		waitpid(child, &status, 0);
+	}
 
 	emit_input_header();
-	emit_param("lock", "free; then held by a child and a grandchild");
+	emit_param("lock", "free; held by the job's user (a child and a grandchild); held by another user");
 	emit_output_expected_header();
-	emit_retval("free: locked; held: locked, child killed");
+	emit_retval("free: locked; job's: locked, child killed; other's: not locked, child alive");
 	emit_output_actual_header();
-	emit_retval("free: %s; held: %s %s, child %s (%s)", free_ok ? "locked" : "not locked",
+	emit_retval("free: %s; job's: %s %s, child %s (%s); other's: %s, child %s", free_ok ? "locked" : "not locked",
 		held ? "busy," : "not busy,", held_ok ? "locked" : "not locked",
-		killed ? "killed" : "not killed", err.c_str());
+		killed ? "killed" : "not killed", err.c_str(), other_ok ? "locked" : "not locked",
+		alive ? "alive" : "not alive");
 
 	close(fd);
 	unlink(lock.c_str());
 	rmdir(top.c_str());
-	if ( ! free_ok || ! held || ! held_ok || ! killed) { FAIL; }
+	if ( ! free_ok || ! held || ! held_ok || ! killed || other_ok || ! alive) { FAIL; }
 	PASS;
 }
 #endif
@@ -530,7 +693,9 @@ bool FTEST_volume_plugin() {
 #if !defined(WIN32)
 	driver.register_function(test_client_calls);
 	driver.register_function(test_find_plugin);
+	driver.register_function(test_record_lines);
 	driver.register_function(test_record_cleanup);
+	driver.register_function(test_cleanup_command);
 #endif
 #if defined(LINUX)
 	driver.register_function(test_lockout);

@@ -22,6 +22,8 @@
 #include "condor_uid.h"
 #include "stl_string_utils.h"
 #include "safe_open.h"
+#include "directory.h"
+#include "mount_volumes.h"
 #include "volume_plugin.h"
 
 #include "picojson/picojson.h"
@@ -35,12 +37,17 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/file.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #endif
 
 namespace htcondor {
 
 const char * const VM_PLUGIN_VOLUMES_RECORD = "htcondor/vm-volumes/plugin-volumes";
+// Its parts.
+static const char * const RECORD_TOP = "htcondor";
+static const char * const RECORD_DIR = "vm-volumes";
+static const char * const RECORD_LEAF = "plugin-volumes";
 const char * const VM_PLUGIN_VOLUME_LOCK_PREFIX = "lock@";
 
 std::string
@@ -516,9 +523,115 @@ VolumePluginClient::Remove(const std::string &name, std::string &err)
 	return Call(method, name_body(name, nullptr), reply, err) && parse_reply(method, reply, obj, err);
 }
 
-// Kills every process other than this one that has the file st open.
+// Reads at most max bytes of name in directory dir_fd.
+static bool
+read_small_at(int dir_fd, const char *name, size_t max, std::string &text)
+{
+	int fd = openat(dir_fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) {
+		return false;
+	}
+	text.clear();
+	char buf[4096];
+	ssize_t n;
+	while (text.size() < max && (n = read(fd, buf, sizeof(buf))) > 0) {
+		text.append(buf, (size_t)n);
+	}
+	close(fd);
+	return true;
+}
+
+// Whether the real, effective, saved and file system user ids of the
+// process whose /proc directory is pid_fd are all uid.
+static bool
+process_uids_are(int pid_fd, unsigned long uid)
+{
+	std::string status;
+	if ( ! read_small_at(pid_fd, "status", 65536, status)) {
+		return false;
+	}
+	size_t at = status.find("\nUid:");
+	if (at == std::string::npos) {
+		return false;
+	}
+	const char *p = status.c_str() + at + 5;
+	for (int i = 0; i < 4; ++i) {
+		char *end = nullptr;
+		errno = 0;
+		unsigned long id = strtoul(p, &end, 10);
+		if (errno != 0 || end == p || id != uid) {
+			return false;
+		}
+		p = end;
+	}
+	return true;
+}
+
+// Whether descriptor fd_name of the process whose /proc directory is
+// pid_fd is a file named lock_name (with inode ino, where the system
+// says), from the descriptor's link and fdinfo, without following it.
+static bool
+fd_is_lock(int pid_fd, int fd_dir_fd, const char *fd_name, const std::string &lock_name, ino_t ino)
+{
+	char target[PATH_MAX + 1];
+	ssize_t n = readlinkat(fd_dir_fd, fd_name, target, sizeof(target) - 1);
+	if (n <= 0) {
+		return false;
+	}
+	std::string link(target, (size_t)n);
+	const std::string deleted = " (deleted)";
+	if (link.size() > deleted.size() && link.compare(link.size() - deleted.size(), deleted.size(), deleted) == 0) {
+		link.resize(link.size() - deleted.size());
+	}
+	size_t slash = link.rfind('/');
+	if (slash == std::string::npos || link.compare(slash + 1, std::string::npos, lock_name) != 0) {
+		return false;
+	}
+	std::string info;
+	std::string info_name = std::string("fdinfo/") + fd_name;
+	if ( ! read_small_at(pid_fd, info_name.c_str(), 65536, info)) {
+		return false;
+	}
+	size_t at = info.find("\nino:");
+	if (at == std::string::npos) {
+		// Older kernels do not say.
+		return true;
+	}
+	return strtoull(info.c_str() + at + 5, nullptr, 10) == (unsigned long long)ino;
+}
+
+#if defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
+static int
+open_pidfd(pid_t pid)
+{
+	return (int)syscall(SYS_pidfd_open, pid, 0);
+}
+
+static int
+pidfd_kill(int pidfd)
+{
+	return (int)syscall(SYS_pidfd_send_signal, pidfd, SIGKILL, nullptr, 0);
+}
+#else
+static int
+open_pidfd(pid_t)
+{
+	errno = ENOSYS;
+	return -1;
+}
+
+static int
+pidfd_kill(int)
+{
+	errno = ENOSYS;
+	return -1;
+}
+#endif
+
+// Kills every process other than this one whose user ids are all uid and
+// that has the lock file lock_name (inode ino) open.
 static void
-kill_file_holders(const struct stat &st)
+kill_lock_holders(const std::string &lock_name, ino_t ino, unsigned long uid)
 {
 	DIR *proc = opendir("/proc");
 	if ( ! proc) {
@@ -533,31 +646,50 @@ kill_file_holders(const struct stat &st)
 		if (pid <= 0 || *end != '\0' || pid == (long)me) {
 			continue;
 		}
-		std::string fds;
-		formatstr(fds, "/proc/%ld/fd", pid);
-		DIR *fd_dir = opendir(fds.c_str());
-		if ( ! fd_dir) {
+		// Opened first: if the pid is reused after this, the signal
+		// goes nowhere.
+		int pidfd = open_pidfd((pid_t)pid);
+		if (pidfd < 0 && errno != ENOSYS) {
 			continue;
 		}
-		struct dirent *fe;
-		while ((fe = readdir(fd_dir))) {
-			struct stat fst;
-			if (fe->d_name[0] == '.' || fstatat(dirfd(fd_dir), fe->d_name, &fst, 0) != 0) {
-				continue;
-			}
-			if (fst.st_dev == st.st_dev && fst.st_ino == st.st_ino) {
+		int pid_fd = openat(dirfd(proc), de->d_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		int fd_dir_fd = pid_fd < 0 ? -1 :
+			openat(pid_fd, "fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		DIR *fd_dir = fd_dir_fd < 0 ? nullptr : fdopendir(fd_dir_fd);
+		if ( ! fd_dir && fd_dir_fd >= 0) {
+			close(fd_dir_fd);
+		}
+		if (fd_dir && process_uids_are(pid_fd, uid)) {
+			struct dirent *fe;
+			while ((fe = readdir(fd_dir))) {
+				if (fe->d_name[0] == '.' || ! fd_is_lock(pid_fd, dirfd(fd_dir), fe->d_name, lock_name, ino)) {
+					continue;
+				}
 				dprintf(D_ALWAYS, "Killing process %ld, which still serves a VM volume\n", pid);
-				kill((pid_t)pid, SIGKILL);
+				if (pidfd >= 0) {
+					pidfd_kill(pidfd);
+				} else {
+					kill((pid_t)pid, SIGKILL);
+				}
 				break;
 			}
 		}
-		closedir(fd_dir);
+		if (fd_dir) {
+			closedir(fd_dir);
+		}
+		if (pid_fd >= 0) {
+			close(pid_fd);
+		}
+		if (pidfd >= 0) {
+			close(pidfd);
+		}
 	}
 	closedir(proc);
 }
 
 bool
-LockOutVolumeUsers(int lock_fd, int wait_secs, std::string &err)
+LockOutVolumeUsers(int lock_fd, const std::string &tag, unsigned long job_uid, int wait_secs,
+	std::string &err)
 {
 	if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) {
 		return true;
@@ -566,12 +698,16 @@ LockOutVolumeUsers(int lock_fd, int wait_secs, std::string &err)
 		formatstr(err, "cannot lock the volume's lock file: %s", strerror(errno));
 		return false;
 	}
+	if (job_uid == 0) {
+		err = "the volume's lock is held, and the job's uid is 0";
+		return false;
+	}
 	struct stat st;
 	if (fstat(lock_fd, &st) != 0) {
 		formatstr(err, "cannot stat the volume's lock file: %s", strerror(errno));
 		return false;
 	}
-	kill_file_holders(st);
+	kill_lock_holders(PluginVolumeLockName(tag), st.st_ino, job_uid);
 	auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(wait_secs);
 	do {
 		if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) {
@@ -586,11 +722,15 @@ LockOutVolumeUsers(int lock_fd, int wait_secs, std::string &err)
 bool
 WritePluginVolumeRecord(int dir_fd, const std::vector<PluginVolumeRecord> &vols, std::string &err)
 {
-	const char *leaf = strrchr(VM_PLUGIN_VOLUMES_RECORD, '/') + 1;
-	std::string text;
-	for (const auto &v: vols) {
-		text += v.driver + " " + v.name + " " + v.id + "\n";
+	const char *leaf = RECORD_LEAF;
+	if (vols.empty()) {
+		if (unlinkat(dir_fd, leaf, 0) != 0 && errno != ENOENT) {
+			formatstr(err, "cannot remove %s: %s", leaf, strerror(errno));
+			return false;
+		}
+		return true;
 	}
+	std::string text = FormatPluginVolumeRecord(vols);
 	std::string tmp = std::string(leaf) + ".new";
 	unlinkat(dir_fd, tmp.c_str(), 0);
 	int fd = openat(dir_fd, tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -610,21 +750,80 @@ WritePluginVolumeRecord(int dir_fd, const std::vector<PluginVolumeRecord> &vols,
 	return true;
 }
 
-void
-CleanupPluginVolumeRecord(const std::string &slot_dir, int timeout,
-	const VolumePluginPaths &paths)
+int
+OpenPluginVolumeDir(const std::string &slot_dir, uid_t trusted_uid, gid_t trusted_gid,
+	std::string &err)
 {
-	std::string path = slot_dir;
-	while ( ! path.empty() && path.back() == '/') {
-		path.pop_back();
+	err.clear();
+	std::string dir = slot_dir;
+	while (dir.size() > 1 && dir.back() == '/') {
+		dir.pop_back();
 	}
-	path += "/";
-	path += VM_PLUGIN_VOLUMES_RECORD;
-
-	TemporaryPrivSentry sentry(PRIV_ROOT);
-	int fd = safe_open_no_create(path.c_str(), O_RDONLY);
+	std::string htcondor_dir = dir + "/" + RECORD_TOP;
+	struct stat st;
+	if (lstat(htcondor_dir.c_str(), &st) != 0 && (errno == ENOENT || errno == ENOTDIR)) {
+		return -1;
+	}
+	int htcondor_fd = OpenVolumeBaseTrusted(htcondor_dir, trusted_uid, trusted_gid, err);
+	if (htcondor_fd < 0) {
+		return -1;
+	}
+	const char *leaf = RECORD_DIR;
+	int fd = openat(htcondor_fd, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	int open_errno = errno;
+	close(htcondor_fd);
 	if (fd < 0) {
-		return;
+		if (open_errno != ENOENT) {
+			formatstr(err, "cannot open %s/%s: %s", htcondor_dir.c_str(), leaf,
+				strerror(open_errno));
+		}
+		return -1;
+	}
+	if (fstat(fd, &st) != 0 || st.st_uid != 0 || (st.st_mode & 022) != 0) {
+		formatstr(err, "%s/%s is not a directory that only root can write", htcondor_dir.c_str(),
+			leaf);
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+bool
+HasPluginVolumeRecord(const std::string &slot_dir, uid_t trusted_uid, gid_t trusted_gid)
+{
+	std::string err;
+	int dir_fd = OpenPluginVolumeDir(slot_dir, trusted_uid, trusted_gid, err);
+	if (dir_fd < 0) {
+		if ( ! err.empty()) {
+			dprintf(D_FULLDEBUG, "No record of VM volumes in %s: %s\n", slot_dir.c_str(), err.c_str());
+		}
+		return false;
+	}
+	const char *leaf = RECORD_LEAF;
+	struct stat st;
+	bool has = fstatat(dir_fd, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0;
+	close(dir_fd);
+	return has;
+}
+
+bool
+CleanupPluginVolumeRecord(const std::string &slot_dir, uid_t trusted_uid, gid_t trusted_gid,
+	int timeout, const VolumePluginPaths &paths)
+{
+	std::string err;
+	int dir_fd = OpenPluginVolumeDir(slot_dir, trusted_uid, trusted_gid, err);
+	if (dir_fd < 0) {
+		if ( ! err.empty()) {
+			dprintf(D_ALWAYS, "Ignoring the VM volumes below %s: %s\n", slot_dir.c_str(), err.c_str());
+		}
+		return true;
+	}
+	const char *leaf = RECORD_LEAF;
+	std::string path = slot_dir + "/" + VM_PLUGIN_VOLUMES_RECORD;
+	int fd = openat(dir_fd, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) {
+		close(dir_fd);
+		return true;
 	}
 	struct stat st;
 	std::string text;
@@ -640,74 +839,184 @@ CleanupPluginVolumeRecord(const std::string &slot_dir, int timeout,
 	close(fd);
 	if ( ! ok) {
 		dprintf(D_ALWAYS, "Ignoring %s: it is not a file that only root can write\n", path.c_str());
-		return;
+		close(dir_fd);
+		return true;
 	}
 
-	// Stop what still serves the volumes, if anything does.
-	std::string dir = path.substr(0, path.rfind('/'));
-	std::vector<int> lock_fds;
-	DIR *d = opendir(dir.c_str());
-	if (d) {
-		struct dirent *de;
-		while ((de = readdir(d))) {
-			if (strncmp(de->d_name, VM_PLUGIN_VOLUME_LOCK_PREFIX,
-					strlen(VM_PLUGIN_VOLUME_LOCK_PREFIX)) != 0) {
-				continue;
-			}
-			int lock_fd = openat(dirfd(d), de->d_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-			struct stat lst;
-			if (lock_fd < 0) {
-				continue;
-			}
-			std::string err;
-			if (fstat(lock_fd, &lst) != 0 || ! S_ISREG(lst.st_mode) || lst.st_uid != 0) {
-				dprintf(D_ALWAYS, "Ignoring %s/%s: not root's file\n", dir.c_str(), de->d_name);
-				close(lock_fd);
-			} else if ( ! LockOutVolumeUsers(lock_fd, 10, err)) {
-				dprintf(D_ALWAYS, "VM volume lock %s/%s: %s\n", dir.c_str(), de->d_name, err.c_str());
-				lock_fds.push_back(lock_fd);
-			} else {
-				lock_fds.push_back(lock_fd);
-			}
-		}
-		closedir(d);
-	}
-
-	bool all_removed = true;
+	std::vector<PluginVolumeRecord> left;
 	for (const auto &line: StringTokenIterator(text, "\n")) {
-		std::vector<std::string> f;
-		for (const auto &w: StringTokenIterator(line, " ")) {
-			f.push_back(w);
-		}
-		if (f.size() != 3 || ! ValidVolumePluginName(f[0])) {
+		PluginVolumeRecord rec;
+		if ( ! ParsePluginVolumeRecordLine(line, rec)) {
 			dprintf(D_ALWAYS, "Ignoring a bad line in %s\n", path.c_str());
 			continue;
 		}
-		std::string sock, err;
-		if ( ! FindVolumePlugin(f[0], sock, err, paths)) {
-			dprintf(D_ALWAYS, "Cannot remove volume %s left by a VM job: %s\n", f[1].c_str(), err.c_str());
-			all_removed = false;
+		std::string sock;
+		if ( ! FindVolumePlugin(rec.driver, sock, err, paths)) {
+			dprintf(D_ALWAYS, "Cannot remove volume %s left by a VM job: %s\n", rec.name.c_str(), err.c_str());
+			left.push_back(rec);
 			continue;
 		}
+
+		// Stop what still serves the volume, if anything does.  Without
+		// a lock file, no launcher could have served it.
+		std::string lock = PluginVolumeLockName(rec.tag);
+		int lock_fd = openat(dir_fd, lock.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+		if (lock_fd < 0 && errno != ENOENT) {
+			dprintf(D_ALWAYS, "Leaving volume %s left by a VM job: cannot open %s: %s\n",
+				rec.name.c_str(), lock.c_str(), strerror(errno));
+			left.push_back(rec);
+			continue;
+		}
+		if (lock_fd >= 0) {
+			struct stat lst;
+			if (fstat(lock_fd, &lst) != 0 || ! S_ISREG(lst.st_mode) || lst.st_uid != 0) {
+				err = lock + " is not root's file";
+				ok = false;
+			} else {
+				ok = LockOutVolumeUsers(lock_fd, rec.tag, rec.uid, 10, err);
+			}
+			if ( ! ok) {
+				dprintf(D_ALWAYS, "Leaving volume %s left by a VM job: %s\n", rec.name.c_str(), err.c_str());
+				close(lock_fd);
+				left.push_back(rec);
+				continue;
+			}
+		}
+
 		VolumePluginClient client(sock, timeout);
-		if ( ! client.Unmount(f[1], f[2], err)) {
-			dprintf(D_ALWAYS, "Volume %s left by a VM job: %s\n", f[1].c_str(), err.c_str());
+		if ( ! rec.unmounted) {
+			if ( ! client.Unmount(rec.name, rec.id, err)) {
+				dprintf(D_ALWAYS, "Leaving volume %s left by a VM job: %s\n", rec.name.c_str(), err.c_str());
+				left.push_back(rec);
+				if (lock_fd >= 0) {
+					close(lock_fd);
+				}
+				continue;
+			}
+			rec.unmounted = true;
 		}
-		if (client.Remove(f[1], err)) {
-			dprintf(D_ALWAYS, "Removed volume %s (plugin %s) left by a VM job\n", f[1].c_str(), f[0].c_str());
+		if (client.Remove(rec.name, err)) {
+			dprintf(D_ALWAYS, "Removed volume %s (plugin %s) left by a VM job\n", rec.name.c_str(), rec.driver.c_str());
+			unlinkat(dir_fd, (rec.tag + "/" + rec.tag).c_str(), AT_REMOVEDIR);
+			unlinkat(dir_fd, rec.tag.c_str(), AT_REMOVEDIR);
+			if (lock_fd >= 0) {
+				unlinkat(dir_fd, lock.c_str(), 0);
+			}
 		} else {
-			dprintf(D_ALWAYS, "Cannot remove volume %s left by a VM job: %s\n", f[1].c_str(), err.c_str());
-			all_removed = false;
+			dprintf(D_ALWAYS, "Cannot remove volume %s left by a VM job: %s\n", rec.name.c_str(), err.c_str());
+			left.push_back(rec);
+		}
+		if (lock_fd >= 0) {
+			close(lock_fd);
 		}
 	}
-	for (int lock_fd: lock_fds) {
-		close(lock_fd);
+	if ( ! WritePluginVolumeRecord(dir_fd, left, err)) {
+		dprintf(D_ALWAYS, "Cannot update %s: %s\n", path.c_str(), err.c_str());
 	}
-	if (all_removed) {
-		unlink(path.c_str());
+	close(dir_fd);
+	return left.empty();
+}
+
+int
+CleanupPluginVolumesCommand(int argc, char *argv[], const char *me)
+{
+	std::string slot_dir;
+	long long trusted_uid = -1, trusted_gid = -1, timeout = -1;
+	for (int i = 1; i < argc; ++i) {
+		const char *a = argv[i];
+		const char *eq = strchr(a, '=');
+		std::string name = eq ? std::string(a, eq - a) : a;
+		const char *value = eq ? eq + 1 : "";
+		char *end = nullptr;
+		errno = 0;
+		long long n = strtoll(value, &end, 10);
+		bool number = isdigit((unsigned char)*value) && *end == '\0' && errno == 0 && n < 4294967295LL;
+		if (name == "--cleanup-plugin-volumes" && eq && slot_dir.empty()) {
+			slot_dir = value;
+		} else if (name == "--trusted-uid" && number) {
+			trusted_uid = n;
+		} else if (name == "--trusted-gid" && number) {
+			trusted_gid = n;
+		} else if (name == "--timeout" && number && n > 0 && n < 86400) {
+			timeout = n;
+		} else {
+			fprintf(stderr, "%s: bad argument %s\n", me, a);
+			return 2;
+		}
 	}
+	std::string err;
+	if ( ! CheckVolumePath(slot_dir, err) || trusted_uid < 0 || trusted_gid < 0 || timeout < 0) {
+		fprintf(stderr, "%s: --cleanup-plugin-volumes needs an absolute directory, "
+			"--trusted-uid, --trusted-gid and --timeout\n", me);
+		return 2;
+	}
+	if (geteuid() != 0) {
+		fprintf(stderr, "%s: --cleanup-plugin-volumes must run as root\n", me);
+		return 2;
+	}
+	return CleanupPluginVolumeRecord(slot_dir, (uid_t)trusted_uid, (gid_t)trusted_gid, (int)timeout) ? 0 : 3;
 }
 
 #endif // !WIN32
+
+// Removes every entry of dir except keep.
+static bool
+remove_all_but(const std::string &dir, const char *keep)
+{
+	Directory d(dir.c_str(), PRIV_ROOT);
+	bool ok = true;
+	const char *name;
+	while ((name = d.Next())) {
+		if (strcmp(name, keep) != 0 && ! d.Remove_Current_File()) {
+			ok = false;
+		}
+	}
+	return ok;
+}
+
+bool
+RemoveSlotDirExceptPluginVolumes(const std::string &slot_dir)
+{
+	bool ok = remove_all_but(slot_dir, RECORD_TOP);
+	return remove_all_but(slot_dir + "/" + RECORD_TOP, RECORD_DIR) && ok;
+}
+
+std::string
+FormatPluginVolumeRecord(const std::vector<PluginVolumeRecord> &vols)
+{
+	std::string text;
+	for (const auto &v: vols) {
+		formatstr_cat(text, "%s %s %s %s %lu %s\n", v.driver.c_str(), v.name.c_str(), v.id.c_str(),
+			v.tag.c_str(), v.uid, v.unmounted ? "unmounted" : "mounted");
+	}
+	return text;
+}
+
+bool
+ParsePluginVolumeRecordLine(const std::string &line, PluginVolumeRecord &rec)
+{
+	std::vector<std::string> f;
+	for (const auto &w: StringTokenIterator(line, " ")) {
+		f.push_back(w);
+	}
+	if (f.size() != 6 || ! ValidVolumePluginName(f[0]) || ! ValidPluginVolumeName(f[1]) ||
+		f[3] == "." || f[3] == ".." || f[3].find_first_of("/@") != std::string::npos ||
+		(f[5] != "mounted" && f[5] != "unmounted")) {
+		return false;
+	}
+	char *end = nullptr;
+	errno = 0;
+	unsigned long uid = strtoul(f[4].c_str(), &end, 10);
+	if (errno != 0 || *end != '\0' || ! isdigit((unsigned char)f[4][0]) || uid == 0) {
+		return false;
+	}
+	rec.driver = f[0];
+	rec.name = f[1];
+	rec.id = f[2];
+	rec.tag = f[3];
+	rec.uid = uid;
+	rec.unmounted = f[5] == "unmounted";
+	return true;
+}
 
 } // namespace htcondor
