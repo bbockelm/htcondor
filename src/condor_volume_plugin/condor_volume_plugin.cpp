@@ -261,22 +261,28 @@ cleanup(const std::string &slot_dir, uid_t trusted_uid, gid_t trusted_gid, long 
 	int dir_fd = OpenPluginVolumeDir(slot_dir, trusted_uid, trusted_gid, err);
 	if (dir_fd < 0) {
 		if ( ! err.empty()) {
-			dprintf(D_ALWAYS, "Ignoring the VM volumes below %s: %s\n", slot_dir.c_str(), err.c_str());
+			dprintf(D_ALWAYS, "Ignoring the volumes from plugins below %s: %s\n", slot_dir.c_str(), err.c_str());
 		}
 		return VOLUME_PLUGIN_OK;
 	}
 	std::vector<PluginVolumeRecord> vols;
 	if ( ! ReadPluginVolumeRecord(dir_fd, vols, err)) {
-		dprintf(D_ALWAYS, "Ignoring the VM volumes below %s: %s\n", slot_dir.c_str(), err.c_str());
+		dprintf(D_ALWAYS, "Leaving the volumes from plugins below %s: %s\n", slot_dir.c_str(), err.c_str());
 		close(dir_fd);
-		return VOLUME_PLUGIN_OK;
+		return VOLUME_PLUGIN_LEFT;
 	}
 
 	std::vector<PluginVolumeRecord> left;
 	for (auto &rec: vols) {
+		// Only the processes serving kind vm can be stopped, by the lock.
+		if (rec.kind != "vm") {
+			dprintf(D_ALWAYS, "Leaving volume %s: unknown kind %s\n", rec.name.c_str(), rec.kind.c_str());
+			left.push_back(rec);
+			continue;
+		}
 		std::string sock;
 		if ( ! FindVolumePlugin(rec.driver, sock, err, paths)) {
-			dprintf(D_ALWAYS, "Cannot remove volume %s left by a VM job: %s\n", rec.name.c_str(), err.c_str());
+			dprintf(D_ALWAYS, "Cannot remove volume %s left by a job: %s\n", rec.name.c_str(), err.c_str());
 			left.push_back(rec);
 			continue;
 		}
@@ -286,7 +292,7 @@ cleanup(const std::string &slot_dir, uid_t trusted_uid, gid_t trusted_gid, long 
 		std::string lock = PluginVolumeLockName(rec.tag);
 		int lock_fd = openat(dir_fd, lock.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
 		if (lock_fd < 0 && errno != ENOENT) {
-			dprintf(D_ALWAYS, "Leaving volume %s left by a VM job: cannot open %s: %s\n",
+			dprintf(D_ALWAYS, "Leaving volume %s left by a job: cannot open %s: %s\n",
 				rec.name.c_str(), lock.c_str(), strerror(errno));
 			left.push_back(rec);
 			continue;
@@ -300,7 +306,7 @@ cleanup(const std::string &slot_dir, uid_t trusted_uid, gid_t trusted_gid, long 
 				ok = LockOutVolumeUsers(lock_fd, rec.tag, rec.uid, LOCKOUT_WAIT, err);
 			}
 			if ( ! ok) {
-				dprintf(D_ALWAYS, "Leaving volume %s left by a VM job: %s\n", rec.name.c_str(), err.c_str());
+				dprintf(D_ALWAYS, "Leaving volume %s left by a job: %s\n", rec.name.c_str(), err.c_str());
 				close(lock_fd);
 				left.push_back(rec);
 				continue;
@@ -309,7 +315,7 @@ cleanup(const std::string &slot_dir, uid_t trusted_uid, gid_t trusted_gid, long 
 
 		if ( ! rec.unmounted) {
 			if (plugin_unmount(sock, rec.name, rec.id, timeout, err) != VOLUME_PLUGIN_OK) {
-				dprintf(D_ALWAYS, "Leaving volume %s left by a VM job: %s\n", rec.name.c_str(),
+				dprintf(D_ALWAYS, "Leaving volume %s left by a job: %s\n", rec.name.c_str(),
 					one_line(err).c_str());
 				left.push_back(rec);
 				if (lock_fd >= 0) {
@@ -320,14 +326,14 @@ cleanup(const std::string &slot_dir, uid_t trusted_uid, gid_t trusted_gid, long 
 			rec.unmounted = true;
 		}
 		if (plugin_remove(sock, rec.name, timeout, err) == VOLUME_PLUGIN_OK) {
-			dprintf(D_ALWAYS, "Removed volume %s (plugin %s) left by a VM job\n", rec.name.c_str(), rec.driver.c_str());
+			dprintf(D_ALWAYS, "Removed volume %s (plugin %s) left by a job\n", rec.name.c_str(), rec.driver.c_str());
 			unlinkat(dir_fd, (rec.tag + "/" + rec.tag).c_str(), AT_REMOVEDIR);
 			unlinkat(dir_fd, rec.tag.c_str(), AT_REMOVEDIR);
 			if (lock_fd >= 0) {
 				unlinkat(dir_fd, lock.c_str(), 0);
 			}
 		} else {
-			dprintf(D_ALWAYS, "Cannot remove volume %s left by a VM job: %s\n", rec.name.c_str(),
+			dprintf(D_ALWAYS, "Cannot remove volume %s left by a job: %s\n", rec.name.c_str(),
 				one_line(err).c_str());
 			left.push_back(rec);
 		}
@@ -336,7 +342,7 @@ cleanup(const std::string &slot_dir, uid_t trusted_uid, gid_t trusted_gid, long 
 		}
 	}
 	if ( ! WritePluginVolumeRecord(dir_fd, left, err)) {
-		dprintf(D_ALWAYS, "Cannot update the record of VM volumes below %s: %s\n", slot_dir.c_str(), err.c_str());
+		dprintf(D_ALWAYS, "Cannot update the record of volumes from plugins below %s: %s\n", slot_dir.c_str(), err.c_str());
 	}
 	close(dir_fd);
 	return left.empty() ? VOLUME_PLUGIN_OK : VOLUME_PLUGIN_LEFT;

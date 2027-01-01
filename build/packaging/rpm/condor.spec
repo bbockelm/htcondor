@@ -896,6 +896,7 @@ rm -rf %{buildroot}
 %_libexecdir/condor/common-cloud-attributes-aws.sh
 %_libexecdir/condor/onedrive_plugin.py
 %_libexecdir/condor/curl_plugin
+%_libexecdir/condor/condor_volume_plugin
 %_libexecdir/condor/pelican_plugin
 %_libexecdir/condor/condor_shared_port
 %_libexecdir/condor/condor_defrag
@@ -1243,7 +1244,6 @@ rm -rf %{buildroot}
 %_sbindir/condor_vm-gahp
 %_libexecdir/condor/libvirt_simple_script.awk
 %_libexecdir/condor/condor_virtiofs_launcher
-%_libexecdir/condor/condor_volume_plugin
 
 %endif
 #################

@@ -30,6 +30,7 @@
 #include "picojson/picojson.h"
 
 #include <chrono>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -42,17 +43,18 @@
 
 namespace htcondor {
 
-const char * const VM_PLUGIN_VOLUMES_RECORD = "htcondor/vm-volumes/plugin-volumes";
+const char * const PLUGIN_VOLUMES_RECORD = "htcondor/plugin-volumes/record";
+const char * const PLUGIN_VOLUMES_RECORD_HEADER = "htcondor-plugin-volumes 1";
 // Its parts.
 static const char * const RECORD_TOP = "htcondor";
-static const char * const RECORD_DIR = "vm-volumes";
-static const char * const RECORD_LEAF = "plugin-volumes";
-const char * const VM_PLUGIN_VOLUME_LOCK_PREFIX = "lock@";
+static const char * const RECORD_DIR = "plugin-volumes";
+static const char * const RECORD_LEAF = "record";
+const char * const PLUGIN_VOLUME_LOCK_PREFIX = "lock@";
 
 std::string
 PluginVolumeLockName(const std::string &tag)
 {
-	return VM_PLUGIN_VOLUME_LOCK_PREFIX + tag;
+	return PLUGIN_VOLUME_LOCK_PREFIX + tag;
 }
 
 // Most bytes read from a plugin or a spec file.
@@ -339,7 +341,7 @@ kill_lock_holders(const std::string &lock_name, ino_t ino, unsigned long uid)
 				if (fe->d_name[0] == '.' || ! fd_is_lock(pid_fd, dirfd(fd_dir), fe->d_name, lock_name, ino)) {
 					continue;
 				}
-				dprintf(D_ALWAYS, "Killing process %ld, which still serves a VM volume\n", pid);
+				dprintf(D_ALWAYS, "Killing process %ld, which still serves a volume\n", pid);
 				if (pidfd >= 0) {
 					pidfd_kill(pidfd);
 				} else {
@@ -469,7 +471,7 @@ HasPluginVolumeRecord(const std::string &slot_dir, uid_t trusted_uid, gid_t trus
 	int dir_fd = OpenPluginVolumeDir(slot_dir, trusted_uid, trusted_gid, err);
 	if (dir_fd < 0) {
 		if ( ! err.empty()) {
-			dprintf(D_FULLDEBUG, "No record of VM volumes in %s: %s\n", slot_dir.c_str(), err.c_str());
+			dprintf(D_FULLDEBUG, "No record of volumes from plugins in %s: %s\n", slot_dir.c_str(), err.c_str());
 		}
 		return false;
 	}
@@ -510,7 +512,12 @@ ReadPluginVolumeRecord(int dir_fd, std::vector<PluginVolumeRecord> &vols, std::s
 		formatstr(err, "%s is not a file that only root can write", leaf);
 		return false;
 	}
-	for (const auto &line: StringTokenIterator(text, "\n")) {
+	size_t nl = text.find('\n');
+	if (nl == std::string::npos || text.compare(0, nl, PLUGIN_VOLUMES_RECORD_HEADER) != 0) {
+		formatstr(err, "%s does not start with \"%s\"", leaf, PLUGIN_VOLUMES_RECORD_HEADER);
+		return false;
+	}
+	for (const auto &line: StringTokenIterator(text.substr(nl + 1), "\n")) {
 		PluginVolumeRecord rec;
 		if ( ! ParsePluginVolumeRecordLine(line, rec)) {
 			dprintf(D_ALWAYS, "Ignoring a bad line in %s\n", leaf);
@@ -560,10 +567,15 @@ RemoveSlotDirExceptPluginVolumes(const std::string &slot_dir)
 std::string
 FormatPluginVolumeRecord(const std::vector<PluginVolumeRecord> &vols)
 {
-	std::string text;
+	std::string text = std::string(PLUGIN_VOLUMES_RECORD_HEADER) + "\n";
 	for (const auto &v: vols) {
-		formatstr_cat(text, "%s %s %s %s %lu %s\n", v.driver.c_str(), v.name.c_str(), v.id.c_str(),
-			v.tag.c_str(), v.uid, v.unmounted ? "unmounted" : "mounted");
+		formatstr_cat(text, "kind=%s driver=%s name=%s id=%s tag=%s uid=%lu state=%s", v.kind.c_str(),
+			v.driver.c_str(), v.name.c_str(), v.id.c_str(), v.tag.c_str(), v.uid,
+			v.unmounted ? "unmounted" : "mounted");
+		for (const auto &o: v.other) {
+			text += " " + o;
+		}
+		text += "\n";
 	}
 	return text;
 }
@@ -571,27 +583,48 @@ FormatPluginVolumeRecord(const std::vector<PluginVolumeRecord> &vols)
 bool
 ParsePluginVolumeRecordLine(const std::string &line, PluginVolumeRecord &rec)
 {
-	std::vector<std::string> f;
+	std::map<std::string, std::string> f;
+	std::vector<std::string> other;
 	for (const auto &w: StringTokenIterator(line, " ")) {
-		f.push_back(w);
+		size_t eq = w.find('=');
+		if (eq == std::string::npos || eq == 0) {
+			return false;
+		}
+		std::string key = w.substr(0, eq);
+		if ( ! f.emplace(key, w.substr(eq + 1)).second) {
+			return false;
+		}
+		if (key != "kind" && key != "driver" && key != "name" && key != "id" && key != "tag" &&
+			key != "uid" && key != "state") {
+			other.push_back(w);
+		}
 	}
-	if (f.size() != 6 || ! ValidVolumePluginName(f[0]) || ! ValidPluginVolumeName(f[1]) ||
-		f[3] == "." || f[3] == ".." || f[3].find_first_of("/@") != std::string::npos ||
-		(f[5] != "mounted" && f[5] != "unmounted")) {
+	for (const char *key: { "kind", "driver", "name", "id", "tag", "uid", "state" }) {
+		if ( ! f.count(key)) {
+			return false;
+		}
+	}
+	const std::string &kind = f["kind"], &tag = f["tag"], &state = f["state"], &uid_text = f["uid"];
+	if (kind.empty() || kind.find_first_not_of("abcdefghijklmnopqrstuvwxyz") != std::string::npos ||
+		! ValidVolumePluginName(f["driver"]) || ! ValidPluginVolumeName(f["name"]) || f["id"].empty() ||
+		tag.empty() || tag == "." || tag == ".." || tag.find_first_of("/@") != std::string::npos ||
+		(state != "mounted" && state != "unmounted")) {
 		return false;
 	}
 	char *end = nullptr;
 	errno = 0;
-	unsigned long uid = strtoul(f[4].c_str(), &end, 10);
-	if (errno != 0 || *end != '\0' || ! isdigit((unsigned char)f[4][0]) || uid == 0) {
+	unsigned long uid = strtoul(uid_text.c_str(), &end, 10);
+	if (errno != 0 || *end != '\0' || ! isdigit((unsigned char)uid_text[0]) || uid == 0) {
 		return false;
 	}
-	rec.driver = f[0];
-	rec.name = f[1];
-	rec.id = f[2];
-	rec.tag = f[3];
+	rec.kind = kind;
+	rec.driver = f["driver"];
+	rec.name = f["name"];
+	rec.id = f["id"];
+	rec.tag = tag;
 	rec.uid = uid;
-	rec.unmounted = f[5] == "unmounted";
+	rec.unmounted = state == "unmounted";
+	rec.other = other;
 	return true;
 }
 

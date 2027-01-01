@@ -284,7 +284,7 @@ helper_path()
 	exe[n] = '\0';
 	std::string dir = exe;
 	dir = dir.substr(0, dir.rfind('/'));
-	for (const char *rel: { "/../condor_vm-gahp/condor_volume_plugin", "/condor_volume_plugin" }) {
+	for (const char *rel: { "/../condor_volume_plugin/condor_volume_plugin", "/condor_volume_plugin" }) {
 		std::string path = dir + rel;
 		if (access(path.c_str(), X_OK) == 0) { return path; }
 	}
@@ -506,29 +506,45 @@ static bool test_find_plugin() {
 static bool test_record_lines() {
 	emit_test("FormatPluginVolumeRecord() and ParsePluginVolumeRecordLine()");
 	std::vector<PluginVolumeRecord> recs(2);
-	recs[0] = { "fake", "v1", "id-1", "t1", 4242, false };
-	recs[1] = { "fake", "v2", "id-2", "t2", 4243, true };
+	recs[0] = { "vm", "fake", "v1", "id-1", "t1", 4242, false, {} };
+	recs[1] = { "vm", "fake", "v2", "id-2", "t2", 4243, true, { "cgroup=/x" } };
 	std::string text = FormatPluginVolumeRecord(recs);
-	std::string expected_text = "fake v1 id-1 t1 4242 mounted\nfake v2 id-2 t2 4243 unmounted\n";
+	std::string expected_text = "htcondor-plugin-volumes 1\n"
+		"kind=vm driver=fake name=v1 id=id-1 tag=t1 uid=4242 state=mounted\n"
+		"kind=vm driver=fake name=v2 id=id-2 tag=t2 uid=4243 state=unmounted cgroup=/x\n";
+	const char *good = "kind=vm driver=fake name=v1 id=id-1 tag=t1 uid=4242 state=mounted";
 	std::string actual;
 	PluginVolumeRecord rec;
-	for (const char *line: { "fake v1 id-1 t1 4242 mounted", "fake v2 id-2 t2 4243 unmounted",
-			"fake v1 id-1 t1 4242", "fake v1 id-1 t1 0 mounted", "fake v1 id-1 t1 -1 mounted",
-			"fake v1 id-1 t/1 4242 mounted", "fake v1 id-1 .. 4242 mounted", "fake v1 id-1 t@1 4242 mounted",
-			"fake v1 id-1 t1 4242 gone", "../x v1 id-1 t1 4242 mounted" }) {
+	for (const char *line: { good,
+			"state=unmounted uid=4243 tag=t2 id=id-2 name=v2 driver=fake kind=job cgroup=/x",
+			"kind=vm driver=fake name=v1 id=id-1 tag=t1 uid=4242",
+			"kind=vm driver=fake name=v1 id=id-1 tag=t1 uid=0 state=mounted",
+			"kind=vm driver=fake name=v1 id=id-1 tag=t1 uid=-1 state=mounted",
+			"kind=vm driver=fake name=v1 id=id-1 tag=t/1 uid=4242 state=mounted",
+			"kind=vm driver=fake name=v1 id=id-1 tag=.. uid=4242 state=mounted",
+			"kind=vm driver=fake name=v1 id=id-1 tag=t@1 uid=4242 state=mounted",
+			"kind=vm driver=fake name=v1 id=id-1 tag=t1 uid=4242 state=gone",
+			"kind=vm driver=../x name=v1 id=id-1 tag=t1 uid=4242 state=mounted",
+			"kind=VM driver=fake name=v1 id=id-1 tag=t1 uid=4242 state=mounted",
+			"kind=vm driver=fake name=v1 id=id-1 tag=t1 uid=4242 state=mounted tag=t2",
+			"kind=vm driver=fake name=v1 id=id-1 tag=t1 uid=4242 state=mounted extra",
+			"fake v1 id-1 t1 4242 mounted" }) {
 		actual += ParsePluginVolumeRecordLine(line, rec) ? 'T' : 'F';
 	}
-	ParsePluginVolumeRecordLine("fake v2 id-2 t2 4243 unmounted", rec);
-	bool fields = rec.driver == "fake" && rec.name == "v2" && rec.id == "id-2" && rec.tag == "t2" &&
-		rec.uid == 4243 && rec.unmounted;
+	ParsePluginVolumeRecordLine("state=unmounted uid=4243 tag=t2 id=id-2 name=v2 driver=fake kind=job cgroup=/x", rec);
+	bool fields = rec.kind == "job" && rec.driver == "fake" && rec.name == "v2" && rec.id == "id-2" &&
+		rec.tag == "t2" && rec.uid == 4243 && rec.unmounted && rec.other.size() == 1 && rec.other[0] == "cgroup=/x";
 
 	emit_input_header();
-	emit_param("lines", "two good; then no state, uid 0, uid -1, tag t/1, tag .., tag t@1, state gone, driver ../x");
+	emit_param("lines", "two good (the second reordered, kind job, an extra key); then no state, uid 0, "
+		"uid -1, tag t/1, tag .., tag t@1, state gone, driver ../x, kind VM, tag twice, a field without =, "
+		"the old format");
 	emit_output_expected_header();
-	emit_retval("TTFFFFFFFF, fields read, text %s", expected_text.c_str());
+	std::string expected = "TTFFFFFFFFFFFF";
+	emit_retval("%s, fields read, text %s", expected.c_str(), expected_text.c_str());
 	emit_output_actual_header();
 	emit_retval("%s, fields %s, text %s", actual.c_str(), fields ? "read" : "wrong", text.c_str());
-	if (actual != "TTFFFFFFFF" || ! fields || text != expected_text) { FAIL; }
+	if (actual != expected || ! fields || text != expected_text) { FAIL; }
 	PASS;
 }
 
@@ -568,7 +584,7 @@ static bool test_record_cleanup() {
 	}
 	std::string top = make_temp_dir();
 	if (top.empty()) { FAIL; }
-	std::string dir = top + "/htcondor/vm-volumes";
+	std::string dir = top + "/htcondor/plugin-volumes";
 	if (mkdir((top + "/htcondor").c_str(), 0755) != 0 || mkdir(dir.c_str(), 0755) != 0 ||
 		mkdir((top + "/run").c_str(), 0755) != 0) {
 		FAIL;
@@ -577,12 +593,13 @@ static bool test_record_cleanup() {
 	if ( ! plugin.ok()) { FAIL; }
 	int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY);
 	std::string err;
-	std::vector<PluginVolumeRecord> recs(5);
-	recs[0] = { "fake", "v1", "id-1", "t1", 4242, false };
-	recs[1] = { "fake", "v2", "id-2", "t2", 4242, true };
-	recs[2] = { "gone", "v3", "id-3", "t3", 4242, false };
-	recs[3] = { "fake", "v4", "id-4", "t4", 4242, false };
-	recs[4] = { "fake", "busy", "id-5", "t5", 4242, false };
+	std::vector<PluginVolumeRecord> recs(6);
+	recs[0] = { "vm", "fake", "v1", "id-1", "t1", 4242, false, {} };
+	recs[1] = { "vm", "fake", "v2", "id-2", "t2", 4242, true, {} };
+	recs[2] = { "vm", "gone", "v3", "id-3", "t3", 4242, false, {} };
+	recs[3] = { "vm", "fake", "v4", "id-4", "t4", 4242, false, {} };
+	recs[4] = { "vm", "fake", "busy", "id-5", "t5", 4242, false, {} };
+	recs[5] = { "job", "fake", "v6", "id-6", "t6", 4242, false, { "cgroup=/x" } };
 	bool wrote = dfd >= 0 && WritePluginVolumeRecord(dfd, recs, err);
 	if (dfd >= 0) { close(dfd); }
 	// t1: a free lock; t4: a lock file that is not root's, so v4 is not
@@ -605,7 +622,7 @@ static bool test_record_cleanup() {
 		size_t at = r.find("\"Name\":\"") + 8;
 		actual += r.substr(0, r.find(' ')) + " " + r.substr(at, r.find('"', at) - at) + ";";
 	}
-	std::string left = get_file(dir + "/plugin-volumes");
+	std::string left = get_file(dir + "/record");
 	struct stat st;
 	std::string files;
 	files += stat((dir + "/lock@t1").c_str(), &st) == 0 ? "lock@t1 " : "";
@@ -613,13 +630,24 @@ static bool test_record_cleanup() {
 	files += stat((dir + "/lock@t4").c_str(), &st) == 0 ? "lock@t4 " : "";
 	files += stat((dir + "/lock@t5").c_str(), &st) == 0 ? "lock@t5 " : "";
 
-	// A vm-volumes that is a symbolic link, and an htcondor directory
+	// A plugin-volumes that is a symbolic link, and an htcondor directory
 	// that others can write, are ignored.
 	std::string other = top + "/other";
 	bool ignored = mkdir(other.c_str(), 0755) == 0 && mkdir((other + "/htcondor").c_str(), 0755) == 0 &&
-		symlink(dir.c_str(), (other + "/htcondor/vm-volumes").c_str()) == 0 &&
+		symlink(dir.c_str(), (other + "/htcondor/plugin-volumes").c_str()) == 0 &&
 		cleanup(other) == VOLUME_PLUGIN_OK;
-	unlink((other + "/htcondor/vm-volumes").c_str());
+	unlink((other + "/htcondor/plugin-volumes").c_str());
+
+	// A record in another format is left as it is.
+	std::string odd = top + "/odd", odd_dir = odd + "/htcondor/plugin-volumes";
+	std::string odd_text = "htcondor-plugin-volumes 2\nkind=vm driver=fake name=v7 id=id-7 tag=t7 uid=4242 state=mounted\n";
+	bool odd_left = mkdir(odd.c_str(), 0755) == 0 && mkdir((odd + "/htcondor").c_str(), 0755) == 0 &&
+		mkdir(odd_dir.c_str(), 0755) == 0 && put_file(odd_dir + "/record", odd_text, 0600) &&
+		cleanup(odd) == VOLUME_PLUGIN_LEFT && get_file(odd_dir + "/record") == odd_text;
+	unlink((odd_dir + "/record").c_str());
+	rmdir(odd_dir.c_str());
+	rmdir((odd + "/htcondor").c_str());
+	rmdir(odd.c_str());
 	ignored = ignored && chmod((top + "/htcondor").c_str(), 0777) == 0 &&
 		cleanup(top) == VOLUME_PLUGIN_OK && ! HasPluginVolumeRecord(top, 0, 0);
 	chmod((top + "/htcondor").c_str(), 0755);
@@ -627,21 +655,24 @@ static bool test_record_cleanup() {
 
 	emit_input_header();
 	emit_param("record", "fake v1 (free lock), fake v2 (unmounted), gone v3 (no such plugin), "
-		"fake v4 (lock not root's), fake busy (Unmount fails)");
+		"fake v4 (lock not root's), fake busy (Unmount fails), kind job v6; another record in format 2");
 	emit_output_expected_header();
 	std::string expected = "VolumeDriver.Unmount v1;VolumeDriver.Remove v1;VolumeDriver.Remove v2;"
 		"VolumeDriver.Unmount busy;";
-	std::string expected_left = "gone v3 id-3 t3 4242 mounted\nfake v4 id-4 t4 4242 mounted\n"
-		"fake busy id-5 t5 4242 mounted\n";
+	std::string expected_left = "htcondor-plugin-volumes 1\n"
+		"kind=vm driver=gone name=v3 id=id-3 tag=t3 uid=4242 state=mounted\n"
+		"kind=vm driver=fake name=v4 id=id-4 tag=t4 uid=4242 state=mounted\n"
+		"kind=vm driver=fake name=busy id=id-5 tag=t5 uid=4242 state=mounted\n"
+		"kind=job driver=fake name=v6 id=id-6 tag=t6 uid=4242 state=mounted cgroup=/x\n";
 	std::string expected_files = "lock@t4 lock@t5 ";
-	emit_retval("%s volumes left: %s files: %s; others ignored", expected.c_str(), expected_left.c_str(),
-		expected_files.c_str());
+	emit_retval("%s volumes left: %s files: %s; others ignored; format 2 left", expected.c_str(),
+		expected_left.c_str(), expected_files.c_str());
 	emit_output_actual_header();
-	emit_retval("%s volumes %s (status %d): %s files: %s; others %s", actual.c_str(),
+	emit_retval("%s volumes %s (status %d): %s files: %s; others %s; %s", actual.c_str(),
 		none_left ? "not left" : "left", cleanup_status, left.c_str(), files.c_str(),
-		ignored ? "ignored" : "not ignored");
+		ignored ? "ignored" : "not ignored", odd_left ? "format 2 left" : "format 2 not left");
 
-	for (const char *f: { "/plugin-volumes", "/lock@t1", "/lock@t4", "/lock@t5", "/t1/t1", "/t1" }) {
+	for (const char *f: { "/record", "/lock@t1", "/lock@t4", "/lock@t5", "/t1/t1", "/t1" }) {
 		unlink((dir + f).c_str());
 		rmdir((dir + f).c_str());
 	}
@@ -652,7 +683,7 @@ static bool test_record_cleanup() {
 	rmdir((top + "/run").c_str());
 	rmdir(top.c_str());
 	if (actual != expected || cleanup_status != VOLUME_PLUGIN_LEFT || left != expected_left ||
-		files != expected_files || ! ignored) { FAIL; }
+		files != expected_files || ! ignored || ! odd_left) { FAIL; }
 	PASS;
 }
 

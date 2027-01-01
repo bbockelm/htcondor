@@ -115,6 +115,7 @@ usr/libexec/condor/condor_ssh_to_job_shell_setup
 usr/libexec/condor/condor_ssh_to_job_sshd_setup
 usr/libexec/condor/condor_transferer
 usr/libexec/condor/condor_urlfetch
+usr/libexec/condor/condor_volume_plugin
 usr/libexec/condor/cred_producer_krb
 usr/libexec/condor/credmon
 usr/libexec/condor/curl_plugin

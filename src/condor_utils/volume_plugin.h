@@ -39,33 +39,47 @@ bool ValidVolumePluginName(std::string_view name);
 // s as a JSON string, with its quotes.
 std::string JsonQuote(std::string_view s);
 
-// A starter that gets plugin volumes for a VM job lists them in this
-// file, relative to its slot directory (EXECUTE/dir_<pid>), one per line
-// as "<driver> <volume name> <mount id> <tag> <job uid> <state>", until
-// it has removed them.  The state is "mounted" (the volume may be
-// mounted) or "unmounted".
-extern const char * const VM_PLUGIN_VOLUMES_RECORD;
+// A starter that gets volumes from plugins for a job lists them in this
+// file, relative to its slot directory (EXECUTE/dir_<pid>), until it has
+// removed them.  The first line is PLUGIN_VOLUMES_RECORD_HEADER; each
+// other line is one volume, as space-separated key=value fields:
+//
+//   kind=vm driver=<plugin> name=<volume> id=<mount id> tag=<tag>
+//   uid=<job uid> state=mounted|unmounted
+//
+// kind says what uses the volume and how to stop it: "vm" (a VM
+// universe job's virtiofsd, which holds the volume's lock file).  state
+// "mounted" means the volume may be mounted.  Other keys are kept as
+// they are.
+extern const char * const PLUGIN_VOLUMES_RECORD;
+extern const char * const PLUGIN_VOLUMES_RECORD_HEADER;
 
-// In the same directory, the lock file of the volume for a guest's tag
-// (no tag contains '@').  The virtiofs launcher holds a shared lock on
-// it, which virtiofsd and its children inherit, so the starter can tell
-// when no process still serves the volume.
+// In the same directory, the lock file of the volume for a tag (no tag
+// contains '@').  For kind vm, the virtiofs launcher holds a shared lock
+// on it, which virtiofsd and its children inherit, so the starter can
+// tell when no process still serves the volume.
 std::string PluginVolumeLockName(const std::string &tag);
-extern const char * const VM_PLUGIN_VOLUME_LOCK_PREFIX;
+extern const char * const PLUGIN_VOLUME_LOCK_PREFIX;
 
 struct PluginVolumeRecord {
+	std::string kind{"vm"};
 	std::string driver;
 	std::string name;
 	std::string id;
 	std::string tag;
 	unsigned long uid{0};
 	bool unmounted{false};
+	// Fields with other keys, as key=value.
+	std::vector<std::string> other;
 };
 
-// The text of a record of vols.
+// The text of a record of vols, with its header.
 std::string FormatPluginVolumeRecord(const std::vector<PluginVolumeRecord> &vols);
 
-// Parses one line of a record.  Returns false if it is not valid.
+// Parses one volume's line of a record.  Returns false if it is not
+// valid: a field is not key=value, a key is repeated, or kind, driver,
+// name, id, tag, uid or state is missing or bad.  Any lowercase word is
+// a valid kind.
 bool ParsePluginVolumeRecordLine(const std::string &line, PluginVolumeRecord &rec);
 
 #if !defined(WIN32)
@@ -100,9 +114,10 @@ bool LockOutVolumeUsers(int lock_fd, const std::string &tag, unsigned long job_u
 bool WritePluginVolumeRecord(int dir_fd, const std::vector<PluginVolumeRecord> &vols,
 	std::string &err);
 
-// Opens <slot_dir>/htcondor/vm-volumes, the directory of the record, if
-// <slot_dir>/htcondor and every directory above it can be changed only by
-// root and trusted_uid (or groups root and trusted_gid), and vm-volumes is
+// Opens <slot_dir>/htcondor/plugin-volumes, the directory of the record,
+// if <slot_dir>/htcondor and every directory above it can be changed only
+// by root and trusted_uid (or groups root and trusted_gid), and
+// plugin-volumes is
 // a directory that root owns and only root can write.  Returns -1 if it
 // does not exist or is not such a directory (err says which, or is empty
 // if it does not exist).  Must be called as root.
@@ -113,8 +128,9 @@ int OpenPluginVolumeDir(const std::string &slot_dir, uid_t trusted_uid, gid_t tr
 bool HasPluginVolumeRecord(const std::string &slot_dir, uid_t trusted_uid, gid_t trusted_gid);
 
 // Reads the record in directory dir_fd (see OpenPluginVolumeDir()) into
-// vols, skipping bad lines.  No record is an empty one.  Fails, with err
-// set, if the record is not a regular file that only root can write.
+// vols, skipping (and logging) bad lines.  No record is an empty one.
+// Fails, with err set, if the record is not a regular file that only
+// root can write, or its header is not PLUGIN_VOLUMES_RECORD_HEADER.
 bool ReadPluginVolumeRecord(int dir_fd, std::vector<PluginVolumeRecord> &vols, std::string &err);
 
 // Sets path to $(LIBEXEC)/condor_volume_plugin, and returns whether it
@@ -138,7 +154,7 @@ enum VolumePluginHelperStatus {
 
 #endif // !WIN32
 
-// Removes everything in slot_dir except htcondor/vm-volumes, which holds
+// Removes everything in slot_dir except htcondor/plugin-volumes, which holds
 // the record of volumes that are left.  Runs as root.
 bool RemoveSlotDirExceptPluginVolumes(const std::string &slot_dir);
 
