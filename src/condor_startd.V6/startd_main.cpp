@@ -726,8 +726,11 @@ init_params( int first_time)
 // The algorithm assumes that the iteration tick rate is once per minute.
 // if it is not then 'hour' or 'day' will be faster or slower to match the tick rate.
 //
-static bool retry_on_this_iter(int iter, CleanupReminder::category /*cat*/)
+static bool retry_on_this_iter(int iter, CleanupReminder::category cat)
 {
+	// retry_cleanup_plugin_volumes() keeps its own times.
+	if (cat == CleanupReminder::category::plugin_volume) return true;
+
 	// try once a day once we the we have been at it longer than a day.
 	if (iter > 60*24) return (iter % (60*24)) == 0;
 
@@ -747,12 +750,24 @@ void CleanupReminderTimerCallback()
 
 	// Set of broken item IDs to restore if successfully cleaned up issue thing (logical volume)
 	std::set<unsigned int> broken_item_ids;
+	std::set<unsigned int> broken_volume_ids;
 
-	auto done = [&broken_item_ids](auto& pair) -> bool {
+	auto done = [&broken_item_ids, &broken_volume_ids](auto& pair) -> bool {
 		const CleanupReminder& cr = pair.first;
 		const int iteration = ++cleanup_reminders[cr];
 
 		if ( ! aggressive_cleanup && ! retry_on_this_iter(iteration, cr.cat)) { return false; }
+
+		// Volumes from plugins are removed by a helper that runs in the
+		// background; it removes the reminder itself once it succeeds.
+		if (cr.cat == CleanupReminder::category::plugin_volume) {
+			bool gone = false;
+			bool finished = retry_cleanup_plugin_volumes(cr.name, aggressive_cleanup, gone);
+			if (gone && cr.broken_id) {
+				broken_volume_ids.insert(cr.broken_id);
+			}
+			return finished;
+		}
 
 		dprintf(D_FULLDEBUG, "cleanup_reminder for %s iteration %d\n", cr.name.c_str(), iteration);
 
@@ -793,6 +808,9 @@ void CleanupReminderTimerCallback()
 
 	if ( ! broken_item_ids.empty()) {
 		resmgr->RestoreBrokenResources(ResourceLockType::LV, broken_item_ids);
+	}
+	if ( ! broken_volume_ids.empty()) {
+		resmgr->RestoreBrokenResources(ResourceLockType::PLUGIN_VOLUME, broken_volume_ids);
 	}
 
 	// if the collection of things to try and clean up is empty, turn off the timer

@@ -56,6 +56,7 @@ enum BuildSlotFailureMode {
 #define BROKEN_CODE_UNCLEAN_LV   5   // could not clean up Logical Volume after job
 #define BROKEN_CODE_HUNG_PID     6   // could not delete all job processes after job
 #define BROKEN_CODE_HUNG_CGROUP  7   // could not clean up the cgroup (probably a hung pid)
+#define BROKEN_CODE_UNCLEAN_VOLUME 8 // could not clean up a volume from a plugin after job
 
 class VolumeManager;
 class Resource;

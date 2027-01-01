@@ -794,4 +794,14 @@ ParsePluginVolumeRecordLine(const std::string &line, PluginVolumeRecord &rec)
 	return true;
 }
 
+int
+PluginVolumeCleanupDelay(int tries)
+{
+	int delay = 300;
+	for (int i = 1; i < tries && delay < 3600; ++i) {
+		delay *= 2;
+	}
+	return std::min(delay, 3600);
+}
+
 } // namespace htcondor

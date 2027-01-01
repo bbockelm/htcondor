@@ -1834,6 +1834,8 @@ Claim::starterExited( Starter* starter, int status)
 				        WEXITSTATUS(status));
 			} else if (WEXITSTATUS(status) == STARTER_EXIT_IMMORTAL_LVM) {
 				reminder = resmgr->findCleanupReminder(CleanupReminder::category::logical_volume, starter->logicalVolumeName());
+			} else if (WEXITSTATUS(status) == STARTER_EXIT_PLUGIN_VOLUME_LEFT) {
+				reminder = resmgr->findCleanupReminder(CleanupReminder::category::plugin_volume, starter->pluginVolumeDir());
 			}
 		}
 
@@ -1905,6 +1907,11 @@ Claim::starterExited( Starter* starter, int status)
 		case STARTER_EXIT_IMMORTAL_JOB_PROCESS:
 			code = BROKEN_CODE_HUNG_PID;
 			reason = "Could not terminate all job processes";
+			break;
+		case STARTER_EXIT_PLUGIN_VOLUME_LEFT:
+			code = BROKEN_CODE_UNCLEAN_VOLUME;
+			reason = "Could not clean up a volume from a plugin";
+			lock = ResourceLockType::PLUGIN_VOLUME;
 			break;
 		case STARTER_EXIT_CGROUP_LOCKED:
 			code = BROKEN_CODE_HUNG_CGROUP;

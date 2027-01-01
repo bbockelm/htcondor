@@ -4473,10 +4473,18 @@ the Access Point can use a policy such as
 
 HTCondor removes each volume when the job's attempt ends, including when
 the *condor_starter* fails. It does not remove a volume that a process
-still uses or that the plugin fails to unmount; the *condor_startd* tries
-again when it cleans up the slot and when it starts. The *condor_startd* advertises
-``HasVMVolume<NAME>`` for a volume from a plugin only while it finds the
-plugin and *condor_volume_plugin*.
+still uses or that the plugin fails to unmount or remove. Such a volume
+leaves its slot broken, with :ad-attr:`SlotBrokenReason` "Could not clean
+up a volume from a plugin". The *condor_startd* tries again to remove the
+volume for up to a day, and restores the slot once it is gone. After
+that, the slot stays broken until the administrator removes the volume
+with the plugin and restarts the *condor_startd*, which also tries again
+when it starts. With :macro:`STARTD_ENFORCE_DISK_LIMITS` or
+:macro:`ENCRYPT_EXECUTE_DIRECTORY`, the *condor_startd* does not try
+again: the administrator removes the volume with the plugin.
+
+The *condor_startd* advertises ``HasVMVolume<NAME>`` for a volume from a
+plugin only while it finds the plugin and *condor_volume_plugin*.
 
 Further reading: `Docker volume plugins
 <https://docs.docker.com/engine/extend/plugins_volume/>`__.

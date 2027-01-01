@@ -1004,6 +1004,8 @@ Machine ClassAd Attributes
         could not clean up Logical Volume after job
      ``6``
         could not delete all job processes after job
+     ``8``
+        could not clean up a volume from a plugin after job
 
 :classad-attribute-def:`SlotBrokenReason`
     A string providing a brief general reason that the slot is broken.

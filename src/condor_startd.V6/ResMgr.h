@@ -156,6 +156,7 @@ enum class ResourceLockType {
 	HUNG_PID,           // Resources broken from hung PID
 	CGROUP,             // Resources broken from locked cgroup
 	LV,                 // Recources broken from leaked LV
+	PLUGIN_VOLUME,      // Resources broken from a volume from a plugin that is left
 };
 
 // holds a broken resource, slot of slot_type

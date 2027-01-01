@@ -69,6 +69,9 @@ public:
 		// originally set.
 	const char *executeDir() { return s_execute_dir.empty() ? nullptr : s_execute_dir.c_str(); }
 	const char *logicalVolumeName() { return s_lv_name.empty() ? nullptr : s_lv_name.c_str(); }
+		// Once reaped, the slot directory whose volumes from plugins the
+		// startd is removing, or "".
+	const std::string &pluginVolumeDir() const { return s_plugin_volume_dir; }
 
 	bool	killHard( time_t timeout );
 	bool	killSoft(time_t timeout);
@@ -158,6 +161,7 @@ private:
 	ClassAd *       s_orphaned_jobad;  // the job ad is transferred from the Claim to here if the claim is deleted before the starter is reaped.
 	ReliSock*       s_job_update_sock;
 	std::string     s_execute_dir;
+	std::string     s_plugin_volume_dir;
 	std::string     s_lv_name; // LogicalVolume name for use with LVM 
 	std::shared_ptr<DCMsgCallback>  m_vacate_job_soft_cb;
 	std::shared_ptr<DCMsgCallback>  m_vacate_job_hard_cb;

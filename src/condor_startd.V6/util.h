@@ -27,7 +27,9 @@ class Stream;
 class Resource;
 
 // Our utilities 
-void	cleanup_execute_dir(int pid, const char *exec_path, const char * lv_name, bool remove_exec_path, bool abnormal_exit, bool lv_encrypted);
+// Returns the slot directory, set aside, whose volumes from plugins are
+// being removed, or "".
+std::string	cleanup_execute_dir(int pid, const char *exec_path, const char * lv_name, bool remove_exec_path, bool abnormal_exit, bool lv_encrypted);
 void	cleanup_execute_dirs(const std::string &exec_path);
 bool	check_execute_dir_perms(const char* exec_path, bool abort_on_error);
 void	check_recovery_file( const char *sandbox_dir, bool abnormal_exit );
@@ -59,7 +61,7 @@ VacateType getVacateType( ClassAd* ad );
 //
 class CleanupReminder {
 public:
-	enum category { logical_volume=0, exec_dir, account };
+	enum category { logical_volume=0, exec_dir, account, plugin_volume };
 	std::string name; // name of resource to cleanup
 	category cat;  // category of resource, e.g execute dir, account name, etc.
 	int      opt; // options, meaning depends on category
@@ -108,6 +110,7 @@ public:
 			case category::exec_dir: { return "directory"; }
 			case category::account: { return "account"; }
 			case category::logical_volume: { return "logical volume"; }
+			case category::plugin_volume: { return "plugin volume"; }
 			default: { return "unknown"; }
 		}
 	}
@@ -124,5 +127,9 @@ void add_cleanup_reminder(const std::string& item, CleanupReminder::category cat
 bool retry_cleanup_logical_volume(const std::string& lv_name, int options, int& err);
 bool retry_cleanup_execute_dir(const std::string & path, int options, int &err);
 bool retry_cleanup_user_account(const std::string & path, int options, int &err);
+// Tries again to remove the volumes from plugins below slot_dir, if it is
+// time or ignore_backoff is set.  Returns true when the reminder is done:
+// either it gave up, or there is no record left, and then sets gone.
+bool retry_cleanup_plugin_volumes(const std::string & slot_dir, bool ignore_backoff, bool &gone);
 
 #endif /* _UTIL_H */

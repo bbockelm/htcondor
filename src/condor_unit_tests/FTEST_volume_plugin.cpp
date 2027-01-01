@@ -28,6 +28,7 @@
 #include "emit.h"
 #include "mount_volumes.h"
 #include "volume_plugin.h"
+#include "exit.h"
 
 #include <atomic>
 #include <mutex>
@@ -989,6 +990,28 @@ static bool test_remove_slot_dir() {
 }
 
 //------------------------------------------------------------------------------------
+static bool test_cleanup_retries() {
+	emit_test("The condor_startd's tries to remove volumes, and the starter's exit code for one left");
+	std::string actual;
+	for (int tries = 1; tries <= 7; ++tries) {
+		formatstr_cat(actual, "%d ", PluginVolumeCleanupDelay(tries));
+	}
+	bool breaks = STARTER_EXIT_PLUGIN_VOLUME_LEFT >= STARTER_EXIT_BROKEN_RES_FIRST &&
+		STARTER_EXIT_PLUGIN_VOLUME_LEFT <= STARTER_EXIT_BROKEN_RES_LAST;
+	formatstr_cat(actual, "limit %d, exit code %s", PLUGIN_VOLUME_CLEANUP_LIMIT,
+		breaks ? "breaks the slot" : "does not break the slot");
+	std::string expected = "300 600 1200 2400 3600 3600 3600 limit 86400, exit code breaks the slot";
+	emit_input_header();
+	emit_param("tries", "1 to 7");
+	emit_output_expected_header();
+	emit_retval("%s", expected.c_str());
+	emit_output_actual_header();
+	emit_retval("%s", actual.c_str());
+	if (actual != expected) { FAIL; }
+	PASS;
+}
+
+//------------------------------------------------------------------------------------
 static bool test_cleanup_command() {
 	emit_test("condor_volume_plugin cleanup checks its arguments");
 	std::string helper = helper_path();
@@ -1152,6 +1175,7 @@ bool FTEST_volume_plugin() {
 	driver.register_function(test_cleanup_killed);
 	driver.register_function(test_cleanup_busy);
 	driver.register_function(test_remove_slot_dir);
+	driver.register_function(test_cleanup_retries);
 	driver.register_function(test_cleanup_command);
 #endif
 #if defined(LINUX)

@@ -310,7 +310,13 @@ Starter::ExceptHandler(const char* errmsg)
 		jic->notifyStarterError(errmsg, true, 0, 0);
 	}
 	RemoteShutdownFast(0);
-	FinalCleanup(STARTER_EXIT_EXCEPTION);
+	int code = FinalCleanup(STARTER_EXIT_EXCEPTION);
+	// A volume from a plugin that is left breaks the slot, even after an
+	// exception.
+	if (code == STARTER_EXIT_PLUGIN_VOLUME_LEFT) {
+		_EXCEPT_Cleanup = NULL;
+		DC_Exit(code);
+	}
 }
 
 void
@@ -4286,6 +4292,14 @@ Starter::removeTempExecuteDir([[maybe_unused]] int& exit_code, const char * move
 		m_lv_handle.reset(nullptr);
 	}
 #endif /* LINUX */
+
+	// A volume from a plugin that is left breaks the slot, unless it is
+	// already broken; the condor_startd tries again to remove it.
+	if (plugin_volumes_left && exit_code < STARTER_EXIT_BROKEN_RES_FIRST) {
+		dprintf(D_STATUS, "Volumes from plugins are left; exiting with code %d\n",
+			STARTER_EXIT_PLUGIN_VOLUME_LEFT);
+		exit_code = STARTER_EXIT_PLUGIN_VOLUME_LEFT;
+	}
 
 	// Remove the scratch directory.
 	Directory execute_dir(Execute, PRIV_ROOT);

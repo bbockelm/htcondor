@@ -168,6 +168,15 @@ enum VolumePluginHelperStatus {
 bool RemoveSlotDirExceptPluginVolumes(const std::string &slot_dir, uid_t trusted_uid,
 	gid_t trusted_gid);
 
+// How long, in seconds, the condor_startd keeps trying to remove the
+// volumes from plugins that a slot directory records: a day.
+const int PLUGIN_VOLUME_CLEANUP_LIMIT = 24 * 3600;
+
+// How long, in seconds, the condor_startd waits after try number tries
+// (1 for the first) before it tries again: five minutes, doubling up to
+// an hour.
+int PluginVolumeCleanupDelay(int tries);
+
 } // namespace htcondor
 
 #endif
