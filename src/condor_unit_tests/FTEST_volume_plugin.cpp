@@ -271,6 +271,8 @@ private:
 			reply = "{\"Mountpoint\":\"/run/fake/mnt\",\"Err\":\"\"}";
 		} else if (method == "VolumeDriver.Unmount" && name == "busy") {
 			reply = "{\"Err\":\"volume busy is in use\"}";
+		} else if ((method == "VolumeDriver.Unmount" || method == "VolumeDriver.Remove") && name == "stuck") {
+			reply = "{\"Err\":\"volume stuck is in use\"}";
 		} else if (method == "VolumeDriver.List") {
 			reply = "{\"Volumes\":[" + listed + "],\"Err\":\"\"}";
 		} else if (gone && (method == "VolumeDriver.Unmount" || method == "VolumeDriver.Remove")) {
@@ -656,7 +658,7 @@ static bool test_record_cleanup() {
 	if ( ! plugin.ok()) { FAIL; }
 	int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY);
 	std::string err;
-	std::vector<PluginVolumeRecord> recs(9);
+	std::vector<PluginVolumeRecord> recs(10);
 	recs[0] = { "vm", "fake", "v1", "id-1", "t1", 4242, PluginVolumeState::Mounted, {} };
 	recs[1] = { "vm", "fake", "v2", "id-2", "t2", 4242, PluginVolumeState::Unmounted, {} };
 	recs[2] = { "vm", "gone", "v3", "id-3", "t3", 4242, PluginVolumeState::Mounted, {} };
@@ -666,13 +668,15 @@ static bool test_record_cleanup() {
 	recs[6] = { "vm", "fake", "v7", "id-7", "t7", 4242, PluginVolumeState::Creating, {} };
 	recs[7] = { "vm", "fake", "v8", "id-8", "t8", 4242, PluginVolumeState::Mounted, {} };
 	recs[8] = { "vm", "fake", "v9", "id-9", "t9", 4242, PluginVolumeState::Creating, {} };
+	recs[9] = { "vm", "fake", "stuck", "id-10", "t10", 4242, PluginVolumeState::Mounted, {} };
 	// The plugin no longer has v8 and v9.
 	plugin.gone("v8");
 	plugin.gone("v9");
 	bool wrote = dfd >= 0 && WritePluginVolumeRecord(dfd, recs, err);
 	if (dfd >= 0) { close(dfd); }
 	// t1: a free lock; t4: a lock file that is not root's, so v4 is not
-	// locked out; t5: a free lock, but the plugin fails the Unmount.
+	// locked out; t5: a free lock, but the plugin fails the Unmount, so
+	// busy is removed anyway.
 	wrote = wrote && put_file(dir + "/lock@t1", "", 0600) && put_file(dir + "/lock@t4", "", 0600) &&
 		chown((dir + "/lock@t4").c_str(), 4242, 4242) == 0 && put_file(dir + "/lock@t5", "", 0600) &&
 		mkdir((dir + "/t1").c_str(), 0755) == 0 && mkdir((dir + "/t1/t1").c_str(), 0755) == 0;
@@ -730,19 +734,21 @@ static bool test_record_cleanup() {
 	emit_input_header();
 	emit_param("record", "fake v1 (free lock), fake v2 (unmounted), gone v3 (no such plugin), "
 		"fake v4 (lock not root's), fake busy (Unmount fails), kind job v6, fake v7 (creating), "
-		"fake v8 (the plugin no longer has it), fake v9 (creating; the plugin does not have it); "
+		"fake v8 (the plugin no longer has it), fake v9 (creating; the plugin does not have it), "
+		"fake stuck (Unmount and Remove fail); "
 		"another record in format 2");
 	emit_output_expected_header();
 	std::string expected = "VolumeDriver.Unmount v1;VolumeDriver.Remove v1;VolumeDriver.Remove v2;"
-		"VolumeDriver.Unmount busy;VolumeDriver.List;VolumeDriver.Remove v7;"
+		"VolumeDriver.Unmount busy;VolumeDriver.List;VolumeDriver.Remove busy;VolumeDriver.Remove v7;"
 		"VolumeDriver.Unmount v8;VolumeDriver.List;VolumeDriver.Remove v8;VolumeDriver.List;"
-		"VolumeDriver.Remove v9;VolumeDriver.List;";
+		"VolumeDriver.Remove v9;VolumeDriver.List;"
+		"VolumeDriver.Unmount stuck;VolumeDriver.List;VolumeDriver.Remove stuck;VolumeDriver.List;";
 	std::string expected_left = "htcondor-plugin-volumes 1\n"
 		"kind=vm driver=gone name=v3 id=id-3 tag=t3 uid=4242 state=mounted\n"
 		"kind=vm driver=fake name=v4 id=id-4 tag=t4 uid=4242 state=mounted\n"
-		"kind=vm driver=fake name=busy id=id-5 tag=t5 uid=4242 state=mounted\n"
-		"kind=job driver=fake name=v6 id=id-6 tag=t6 uid=4242 state=mounted cgroup=/x\n";
-	std::string expected_files = "lock@t4 lock@t5 ";
+		"kind=job driver=fake name=v6 id=id-6 tag=t6 uid=4242 state=mounted cgroup=/x\n"
+		"kind=vm driver=fake name=stuck id=id-10 tag=t10 uid=4242 state=mounted\n";
+	std::string expected_files = "lock@t4 ";
 	emit_retval("%s volumes left: %s files: %s; others ignored; format 2 left", expected.c_str(),
 		expected_left.c_str(), expected_files.c_str());
 	emit_output_actual_header();

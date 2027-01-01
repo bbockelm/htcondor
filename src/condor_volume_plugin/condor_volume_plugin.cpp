@@ -292,10 +292,10 @@ plugin_remove(const std::string &sock, const std::string &name, long timeout, st
 }
 
 // For each volume in the record below slot_dir: locks out the processes
-// that still serve it, then unmounts and removes it.  A volume that
-// cannot be locked out is not unmounted, and a volume that cannot be
-// unmounted is not removed; both stay in the record, with their lock
-// files, as does a volume whose removal failed.  The record is rewritten
+// that still serve it, then unmounts and removes it, even if the Unmount
+// fails.  A volume that cannot be locked out is neither unmounted nor
+// removed; it stays in the record, with its lock file, as does a volume
+// whose removal failed.  The record is rewritten
 // after each volume is unmounted or removed, and is removed when no
 // volume is left.  If another cleanup holds the directory of the record,
 // this one leaves it alone.
@@ -377,18 +377,16 @@ cleanup(const std::string &slot_dir, uid_t trusted_uid, gid_t trusted_gid, long 
 			}
 		}
 
-		// A volume that was being created was never mounted.
+		// A volume that was being created was never mounted.  A volume
+		// that no process holds is removed even if its Unmount fails.
 		if (rec.state == PluginVolumeState::Mounted) {
-			if (plugin_unmount(sock, rec.name, rec.id, timeout, err) != VOLUME_PLUGIN_OK) {
-				dprintf(D_ALWAYS, "Leaving volume %s left by a job: %s\n", rec.name.c_str(),
+			if (plugin_unmount(sock, rec.name, rec.id, timeout, err) == VOLUME_PLUGIN_OK) {
+				rec.state = PluginVolumeState::Unmounted;
+				save();
+			} else {
+				dprintf(D_ALWAYS, "Unmounting volume %s left by a job failed: %s\n", rec.name.c_str(),
 					one_line(err).c_str());
-				if (lock_fd >= 0) {
-					close(lock_fd);
-				}
-				continue;
 			}
-			rec.state = PluginVolumeState::Unmounted;
-			save();
 		}
 		if (plugin_remove(sock, rec.name, timeout, err) == VOLUME_PLUGIN_OK) {
 			dprintf(D_ALWAYS, "Removed volume %s (plugin %s) left by a job\n", rec.name.c_str(), rec.driver.c_str());
