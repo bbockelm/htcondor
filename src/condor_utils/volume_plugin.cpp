@@ -20,6 +20,7 @@
 #include "condor_common.h"
 #include "condor_debug.h"
 #include "condor_uid.h"
+#include "condor_config.h"
 #include "stl_string_utils.h"
 #include "safe_open.h"
 #include "directory.h"
@@ -34,11 +35,9 @@
 
 #if !defined(WIN32)
 #include <dirent.h>
-#include <poll.h>
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/syscall.h>
-#include <sys/un.h>
 #endif
 
 namespace htcondor {
@@ -196,331 +195,6 @@ FindVolumePlugin(const std::string &name, std::string &socket_path, std::string 
 		err += " or " + dir;
 	}
 	return false;
-}
-
-namespace {
-
-using Clock = std::chrono::steady_clock;
-
-// Milliseconds left until deadline, at least 0.
-int
-ms_left(Clock::time_point deadline)
-{
-	auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
-	return left > 0 ? (int)std::min<long long>(left, 1000LL * 3600) : 0;
-}
-
-bool
-wait_fd(int fd, short events, Clock::time_point deadline, std::string &err)
-{
-	while (true) {
-		struct pollfd pfd = { fd, events, 0 };
-		int rc = poll(&pfd, 1, ms_left(deadline));
-		if (rc > 0) {
-			return true;
-		}
-		if (rc == 0) {
-			err = "timed out";
-			return false;
-		}
-		if (errno != EINTR) {
-			formatstr(err, "poll: %s", strerror(errno));
-			return false;
-		}
-	}
-}
-
-// Splits an HTTP/1.x response into its status and its body, decoding a
-// chunked body.
-bool
-parse_http_response(const std::string &raw, int &status, std::string &body, std::string &err)
-{
-	size_t end = raw.find("\r\n\r\n");
-	if (end == std::string::npos) {
-		err = "the reply has no complete HTTP header";
-		return false;
-	}
-	std::string head = raw.substr(0, end);
-	std::string rest = raw.substr(end + 4);
-	size_t eol = head.find("\r\n");
-	std::string status_line = head.substr(0, eol);
-	if (status_line.compare(0, 7, "HTTP/1.") != 0 || status_line.size() < 12 ||
-		! isdigit((unsigned char)status_line[9])) {
-		err = "the reply is not HTTP/1.x";
-		return false;
-	}
-	status = atoi(status_line.c_str() + 9);
-
-	long long content_length = -1;
-	bool chunked = false;
-	size_t at = eol == std::string::npos ? head.size() : eol + 2;
-	while (at < head.size()) {
-		size_t next = head.find("\r\n", at);
-		if (next == std::string::npos) {
-			next = head.size();
-		}
-		std::string line = head.substr(at, next - at);
-		at = next + 2;
-		size_t colon = line.find(':');
-		if (colon == std::string::npos) {
-			continue;
-		}
-		std::string name = line.substr(0, colon);
-		std::string value = line.substr(colon + 1);
-		trim(value);
-		if (strcasecmp(name.c_str(), "Content-Length") == 0) {
-			char *e = nullptr;
-			content_length = strtoll(value.c_str(), &e, 10);
-			if (value.empty() || *e != '\0' || content_length < 0) {
-				err = "the reply has a bad Content-Length";
-				return false;
-			}
-		} else if (strcasecmp(name.c_str(), "Transfer-Encoding") == 0) {
-			lower_case(value);
-			chunked = value.find("chunked") != std::string::npos;
-		}
-	}
-
-	if (chunked) {
-		body.clear();
-		size_t pos = 0;
-		while (true) {
-			size_t line_end = rest.find("\r\n", pos);
-			if (line_end == std::string::npos) {
-				err = "the reply's chunked body is cut short";
-				return false;
-			}
-			char *e = nullptr;
-			std::string size_text = rest.substr(pos, line_end - pos);
-			unsigned long long n = strtoull(size_text.c_str(), &e, 16);
-			if (size_text.empty() || (*e != '\0' && *e != ';') || n > MAX_REPLY) {
-				err = "the reply's chunked body is malformed";
-				return false;
-			}
-			pos = line_end + 2;
-			if (n == 0) {
-				return true;
-			}
-			if (rest.size() < pos + n + 2) {
-				err = "the reply's chunked body is cut short";
-				return false;
-			}
-			body.append(rest, pos, n);
-			pos += n + 2;
-		}
-	}
-	if (content_length >= 0) {
-		if ((long long)rest.size() < content_length) {
-			err = "the reply's body is cut short";
-			return false;
-		}
-		body = rest.substr(0, (size_t)content_length);
-		return true;
-	}
-	body = rest;
-	return true;
-}
-
-// The reply as a JSON object, or false with err set, also if its Err is
-// not empty.
-bool
-parse_reply(const std::string &method, const std::string &text, picojson::object &obj,
-	std::string &err)
-{
-	picojson::value v;
-	std::string perr = picojson::parse(v, text);
-	if ( ! perr.empty() || ! v.is<picojson::object>()) {
-		formatstr(err, "%s: the reply is not a JSON object", method.c_str());
-		return false;
-	}
-	obj = v.get<picojson::object>();
-	auto it = obj.find("Err");
-	if (it != obj.end() && it->second.is<std::string>() && ! it->second.get<std::string>().empty()) {
-		formatstr(err, "%s: %s", method.c_str(), it->second.get<std::string>().c_str());
-		return false;
-	}
-	return true;
-}
-
-} // namespace
-
-bool
-VolumePluginClient::Call(const std::string &method, const std::string &body,
-	std::string &reply, std::string &err)
-{
-	auto deadline = Clock::now() + std::chrono::seconds(m_timeout);
-	struct sockaddr_un sa;
-	memset(&sa, 0, sizeof(sa));
-	sa.sun_family = AF_UNIX;
-	if (m_socket.empty() || m_socket.size() >= sizeof(sa.sun_path)) {
-		formatstr(err, "%s: socket path '%s' is empty or too long", method.c_str(), m_socket.c_str());
-		return false;
-	}
-	memcpy(sa.sun_path, m_socket.c_str(), m_socket.size());
-
-	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-	if (fd < 0) {
-		formatstr(err, "%s: socket: %s", method.c_str(), strerror(errno));
-		return false;
-	}
-	std::string why;
-	bool ok = true;
-	if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
-		if (errno == EINPROGRESS || errno == EAGAIN) {
-			int so_err = 0;
-			socklen_t len = sizeof(so_err);
-			ok = wait_fd(fd, POLLOUT, deadline, why) &&
-				getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len) == 0 && so_err == 0;
-			if (ok == false && why.empty()) {
-				why = strerror(so_err ? so_err : errno);
-			}
-		} else {
-			ok = false;
-			why = strerror(errno);
-		}
-		if ( ! ok) {
-			formatstr(err, "%s: cannot connect to %s: %s", method.c_str(), m_socket.c_str(), why.c_str());
-			close(fd);
-			return false;
-		}
-	}
-
-	// As dockerd sends it.
-	std::string request;
-	formatstr(request, "POST /%s HTTP/1.1\r\nHost: plugin.moby.localhost\r\n"
-		"Accept: application/vnd.docker.plugins.v1.2+json\r\n"
-		"Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-		method.c_str(), body.size());
-	request += body;
-	size_t sent = 0;
-	while (sent < request.size()) {
-		ssize_t n = send(fd, request.data() + sent, request.size() - sent, MSG_NOSIGNAL);
-		if (n > 0) {
-			sent += (size_t)n;
-		} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-			if ( ! wait_fd(fd, POLLOUT, deadline, why)) {
-				formatstr(err, "%s: sending to %s: %s", method.c_str(), m_socket.c_str(), why.c_str());
-				close(fd);
-				return false;
-			}
-		} else {
-			formatstr(err, "%s: sending to %s: %s", method.c_str(), m_socket.c_str(), strerror(errno));
-			close(fd);
-			return false;
-		}
-	}
-
-	// Read to EOF; the plugin closes the connection after its reply.
-	std::string raw;
-	char buf[8192];
-	while (true) {
-		ssize_t n = recv(fd, buf, sizeof(buf), 0);
-		if (n > 0) {
-			raw.append(buf, (size_t)n);
-			if (raw.size() > MAX_REPLY) {
-				formatstr(err, "%s: the reply is longer than %zu bytes", method.c_str(), MAX_REPLY);
-				close(fd);
-				return false;
-			}
-		} else if (n == 0) {
-			break;
-		} else if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-			if ( ! wait_fd(fd, POLLIN, deadline, why)) {
-				formatstr(err, "%s: waiting for %s: %s", method.c_str(), m_socket.c_str(), why.c_str());
-				close(fd);
-				return false;
-			}
-		} else {
-			formatstr(err, "%s: reading from %s: %s", method.c_str(), m_socket.c_str(), strerror(errno));
-			close(fd);
-			return false;
-		}
-	}
-	close(fd);
-
-	int status = 0;
-	if ( ! parse_http_response(raw, status, reply, why)) {
-		formatstr(err, "%s: %s", method.c_str(), why.c_str());
-		return false;
-	}
-	if (status != 200) {
-		picojson::object obj;
-		if ( ! parse_reply(method, reply, obj, err)) {
-			// err has the plugin's Err, or says the body is not JSON.
-			formatstr_cat(err, " (HTTP status %d)", status);
-		} else {
-			formatstr(err, "%s: HTTP status %d", method.c_str(), status);
-		}
-		return false;
-	}
-	return true;
-}
-
-static std::string
-name_body(const std::string &name, const std::string *id)
-{
-	std::string body = "{\"Name\":" + JsonQuote(name);
-	if (id) {
-		body += ",\"ID\":" + JsonQuote(*id);
-	}
-	return body + "}";
-}
-
-bool
-VolumePluginClient::Create(const std::string &name,
-	const std::vector<std::pair<std::string, std::string>> &opts, std::string &err)
-{
-	std::string body = "{\"Name\":" + JsonQuote(name) + ",\"Opts\":{";
-	bool first = true;
-	for (const auto &[k, v]: opts) {
-		if ( ! first) {
-			body += ",";
-		}
-		first = false;
-		body += JsonQuote(k) + ":" + JsonQuote(v);
-	}
-	body += "}}";
-	std::string reply;
-	picojson::object obj;
-	const std::string method = "VolumeDriver.Create";
-	return Call(method, body, reply, err) && parse_reply(method, reply, obj, err);
-}
-
-bool
-VolumePluginClient::Mount(const std::string &name, const std::string &id,
-	std::string &mountpoint, std::string &err)
-{
-	std::string reply;
-	picojson::object obj;
-	const std::string method = "VolumeDriver.Mount";
-	if ( ! Call(method, name_body(name, &id), reply, err) || ! parse_reply(method, reply, obj, err)) {
-		return false;
-	}
-	auto it = obj.find("Mountpoint");
-	if (it == obj.end() || ! it->second.is<std::string>() || it->second.get<std::string>().empty()) {
-		formatstr(err, "%s: the reply has no Mountpoint", method.c_str());
-		return false;
-	}
-	mountpoint = it->second.get<std::string>();
-	return true;
-}
-
-bool
-VolumePluginClient::Unmount(const std::string &name, const std::string &id, std::string &err)
-{
-	std::string reply;
-	picojson::object obj;
-	const std::string method = "VolumeDriver.Unmount";
-	return Call(method, name_body(name, &id), reply, err) && parse_reply(method, reply, obj, err);
-}
-
-bool
-VolumePluginClient::Remove(const std::string &name, std::string &err)
-{
-	std::string reply;
-	picojson::object obj;
-	const std::string method = "VolumeDriver.Remove";
-	return Call(method, name_body(name, nullptr), reply, err) && parse_reply(method, reply, obj, err);
 }
 
 // Reads at most max bytes of name in directory dir_fd.
@@ -807,23 +481,17 @@ HasPluginVolumeRecord(const std::string &slot_dir, uid_t trusted_uid, gid_t trus
 }
 
 bool
-CleanupPluginVolumeRecord(const std::string &slot_dir, uid_t trusted_uid, gid_t trusted_gid,
-	int timeout, const VolumePluginPaths &paths)
+ReadPluginVolumeRecord(int dir_fd, std::vector<PluginVolumeRecord> &vols, std::string &err)
 {
-	std::string err;
-	int dir_fd = OpenPluginVolumeDir(slot_dir, trusted_uid, trusted_gid, err);
-	if (dir_fd < 0) {
-		if ( ! err.empty()) {
-			dprintf(D_ALWAYS, "Ignoring the VM volumes below %s: %s\n", slot_dir.c_str(), err.c_str());
-		}
-		return true;
-	}
+	vols.clear();
 	const char *leaf = RECORD_LEAF;
-	std::string path = slot_dir + "/" + VM_PLUGIN_VOLUMES_RECORD;
 	int fd = openat(dir_fd, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
 	if (fd < 0) {
-		close(dir_fd);
-		return true;
+		if (errno == ENOENT) {
+			return true;
+		}
+		formatstr(err, "cannot open %s: %s", leaf, strerror(errno));
+		return false;
 	}
 	struct stat st;
 	std::string text;
@@ -835,126 +503,34 @@ CleanupPluginVolumeRecord(const std::string &slot_dir, uid_t trusted_uid, gid_t 
 		while ((n = read(fd, buf, sizeof(buf))) > 0) {
 			text.append(buf, (size_t)n);
 		}
+		ok = n == 0;
 	}
 	close(fd);
 	if ( ! ok) {
-		dprintf(D_ALWAYS, "Ignoring %s: it is not a file that only root can write\n", path.c_str());
-		close(dir_fd);
-		return true;
+		formatstr(err, "%s is not a file that only root can write", leaf);
+		return false;
 	}
-
-	std::vector<PluginVolumeRecord> left;
 	for (const auto &line: StringTokenIterator(text, "\n")) {
 		PluginVolumeRecord rec;
 		if ( ! ParsePluginVolumeRecordLine(line, rec)) {
-			dprintf(D_ALWAYS, "Ignoring a bad line in %s\n", path.c_str());
+			dprintf(D_ALWAYS, "Ignoring a bad line in %s\n", leaf);
 			continue;
 		}
-		std::string sock;
-		if ( ! FindVolumePlugin(rec.driver, sock, err, paths)) {
-			dprintf(D_ALWAYS, "Cannot remove volume %s left by a VM job: %s\n", rec.name.c_str(), err.c_str());
-			left.push_back(rec);
-			continue;
-		}
-
-		// Stop what still serves the volume, if anything does.  Without
-		// a lock file, no launcher could have served it.
-		std::string lock = PluginVolumeLockName(rec.tag);
-		int lock_fd = openat(dir_fd, lock.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-		if (lock_fd < 0 && errno != ENOENT) {
-			dprintf(D_ALWAYS, "Leaving volume %s left by a VM job: cannot open %s: %s\n",
-				rec.name.c_str(), lock.c_str(), strerror(errno));
-			left.push_back(rec);
-			continue;
-		}
-		if (lock_fd >= 0) {
-			struct stat lst;
-			if (fstat(lock_fd, &lst) != 0 || ! S_ISREG(lst.st_mode) || lst.st_uid != 0) {
-				err = lock + " is not root's file";
-				ok = false;
-			} else {
-				ok = LockOutVolumeUsers(lock_fd, rec.tag, rec.uid, 10, err);
-			}
-			if ( ! ok) {
-				dprintf(D_ALWAYS, "Leaving volume %s left by a VM job: %s\n", rec.name.c_str(), err.c_str());
-				close(lock_fd);
-				left.push_back(rec);
-				continue;
-			}
-		}
-
-		VolumePluginClient client(sock, timeout);
-		if ( ! rec.unmounted) {
-			if ( ! client.Unmount(rec.name, rec.id, err)) {
-				dprintf(D_ALWAYS, "Leaving volume %s left by a VM job: %s\n", rec.name.c_str(), err.c_str());
-				left.push_back(rec);
-				if (lock_fd >= 0) {
-					close(lock_fd);
-				}
-				continue;
-			}
-			rec.unmounted = true;
-		}
-		if (client.Remove(rec.name, err)) {
-			dprintf(D_ALWAYS, "Removed volume %s (plugin %s) left by a VM job\n", rec.name.c_str(), rec.driver.c_str());
-			unlinkat(dir_fd, (rec.tag + "/" + rec.tag).c_str(), AT_REMOVEDIR);
-			unlinkat(dir_fd, rec.tag.c_str(), AT_REMOVEDIR);
-			if (lock_fd >= 0) {
-				unlinkat(dir_fd, lock.c_str(), 0);
-			}
-		} else {
-			dprintf(D_ALWAYS, "Cannot remove volume %s left by a VM job: %s\n", rec.name.c_str(), err.c_str());
-			left.push_back(rec);
-		}
-		if (lock_fd >= 0) {
-			close(lock_fd);
-		}
+		vols.push_back(rec);
 	}
-	if ( ! WritePluginVolumeRecord(dir_fd, left, err)) {
-		dprintf(D_ALWAYS, "Cannot update %s: %s\n", path.c_str(), err.c_str());
-	}
-	close(dir_fd);
-	return left.empty();
+	return true;
 }
 
-int
-CleanupPluginVolumesCommand(int argc, char *argv[], const char *me)
+bool
+FindVolumePluginHelper(std::string &path)
 {
-	std::string slot_dir;
-	long long trusted_uid = -1, trusted_gid = -1, timeout = -1;
-	for (int i = 1; i < argc; ++i) {
-		const char *a = argv[i];
-		const char *eq = strchr(a, '=');
-		std::string name = eq ? std::string(a, eq - a) : a;
-		const char *value = eq ? eq + 1 : "";
-		char *end = nullptr;
-		errno = 0;
-		long long n = strtoll(value, &end, 10);
-		bool number = isdigit((unsigned char)*value) && *end == '\0' && errno == 0 && n < 4294967295LL;
-		if (name == "--cleanup-plugin-volumes" && eq && slot_dir.empty()) {
-			slot_dir = value;
-		} else if (name == "--trusted-uid" && number) {
-			trusted_uid = n;
-		} else if (name == "--trusted-gid" && number) {
-			trusted_gid = n;
-		} else if (name == "--timeout" && number && n > 0 && n < 86400) {
-			timeout = n;
-		} else {
-			fprintf(stderr, "%s: bad argument %s\n", me, a);
-			return 2;
-		}
+	path.clear();
+	std::string libexec;
+	if ( ! param(libexec, "LIBEXEC")) {
+		return false;
 	}
-	std::string err;
-	if ( ! CheckVolumePath(slot_dir, err) || trusted_uid < 0 || trusted_gid < 0 || timeout < 0) {
-		fprintf(stderr, "%s: --cleanup-plugin-volumes needs an absolute directory, "
-			"--trusted-uid, --trusted-gid and --timeout\n", me);
-		return 2;
-	}
-	if (geteuid() != 0) {
-		fprintf(stderr, "%s: --cleanup-plugin-volumes must run as root\n", me);
-		return 2;
-	}
-	return CleanupPluginVolumeRecord(slot_dir, (uid_t)trusted_uid, (gid_t)trusted_gid, (int)timeout) ? 0 : 3;
+	path = libexec + "/condor_volume_plugin";
+	return access(path.c_str(), X_OK) == 0;
 }
 
 #endif // !WIN32

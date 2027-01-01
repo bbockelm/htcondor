@@ -33,6 +33,9 @@ if (LINUX AND WITH_LIBVIRT)
   target_link_libraries(condor_vm-gahp PRIVATE LIBVIRT::LIBVIRT)
 
   condor_exe( condor_virtiofs_launcher "condor_virtiofs_launcher.cpp" ${C_LIBEXEC} "${CONDOR_TOOL_LIBS}" OFF )
+  if (CURL_FOUND)
+    condor_exe( condor_volume_plugin "condor_volume_plugin.cpp" ${C_LIBEXEC} "${CURL_FOUND};${CONDOR_TOOL_LIBS}" OFF )
+  endif()
 
 
    install ( FILES libvirt_simple_script.awk DESTINATION ${C_LIBEXEC} PERMISSIONS ${CONDOR_SCRIPT_PERMS} )

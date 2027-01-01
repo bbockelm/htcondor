@@ -17,8 +17,8 @@
  *
  ***************************************************************/
 
-// TEST: the Docker volume plugin client in volume_plugin.h, and the
-// plugin volume parts of mount_volumes.h
+// TEST: Docker volume plugin support in volume_plugin.h, the plugin
+// volume parts of mount_volumes.h, and condor_volume_plugin
 
 #include "condor_common.h"
 #include "condor_debug.h"
@@ -37,9 +37,11 @@
 
 #if !defined(WIN32)
 #include <poll.h>
+#include <spawn.h>
 #include <sys/file.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+extern char **environ;
 #endif
 
 using namespace htcondor;
@@ -154,7 +156,7 @@ static bool test_resolve_plugin_volume() {
 // `mode` says.
 class FakePlugin {
 public:
-	enum Mode { Normal, Error, Malformed, Slow, Chunked, Status500, Hangup, NoMountpoint };
+	enum Mode { Normal, Error, Malformed, Slow, Chunked, Status500, Hangup, NoMountpoint, Huge };
 
 	explicit FakePlugin(const std::string &path) : m_path(path) {
 		m_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -231,6 +233,7 @@ private:
 		case Malformed: reply = "{\"Mountpoint\": "; break;
 		case Status500: reply = "{\"Err\":\"plugin broke\"}"; status = 500; break;
 		case NoMountpoint: reply = "{\"Err\":\"\"}"; break;
+		case Huge: reply = "{\"Mountpoint\":\"/run/fake/mnt\",\"X\":\"" + std::string(2 << 20, 'x') + "\"}"; break;
 		case Hangup: return;
 		case Slow: {
 			// Answer only once the client has given up.
@@ -271,64 +274,155 @@ make_temp_dir()
 	return d ? d : "";
 }
 
+// Where the build puts condor_volume_plugin, or "" if it is not there.
+static std::string
+helper_path()
+{
+	char exe[PATH_MAX];
+	ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+	if (n <= 0) { return ""; }
+	exe[n] = '\0';
+	std::string dir = exe;
+	dir = dir.substr(0, dir.rfind('/'));
+	for (const char *rel: { "/../condor_vm-gahp/condor_volume_plugin", "/condor_volume_plugin" }) {
+		std::string path = dir + rel;
+		if (access(path.c_str(), X_OK) == 0) { return path; }
+	}
+	return "";
+}
+
+struct HelperRun {
+	int status{-1};
+	std::string out;
+	std::string err;
+};
+
+// Runs condor_volume_plugin with args, and waits up to 30 seconds.
+static HelperRun
+run_helper(const std::string &helper, const std::vector<std::string> &args)
+{
+	HelperRun run;
+	int out_pipe[2], err_pipe[2];
+	if (pipe(out_pipe) != 0) { return run; }
+	if (pipe(err_pipe) != 0) { close(out_pipe[0]); close(out_pipe[1]); return run; }
+	posix_spawn_file_actions_t fa;
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_adddup2(&fa, out_pipe[1], 1);
+	posix_spawn_file_actions_adddup2(&fa, err_pipe[1], 2);
+	posix_spawn_file_actions_addclose(&fa, out_pipe[0]);
+	posix_spawn_file_actions_addclose(&fa, err_pipe[0]);
+	std::vector<std::string> all = { helper };
+	all.insert(all.end(), args.begin(), args.end());
+	std::vector<char *> argv;
+	for (auto &a: all) { argv.push_back(a.data()); }
+	argv.push_back(nullptr);
+	pid_t pid = -1;
+	int rc = posix_spawn(&pid, helper.c_str(), &fa, nullptr, argv.data(), environ);
+	posix_spawn_file_actions_destroy(&fa);
+	close(out_pipe[1]);
+	close(err_pipe[1]);
+	if (rc == 0) {
+		struct pollfd pfds[2] = { { out_pipe[0], POLLIN, 0 }, { err_pipe[0], POLLIN, 0 } };
+		std::string *bufs[2] = { &run.out, &run.err };
+		int open_fds = 2;
+		time_t deadline = time(nullptr) + 30;
+		while (open_fds > 0 && time(nullptr) < deadline) {
+			if (poll(pfds, 2, 1000) <= 0) { continue; }
+			for (int i = 0; i < 2; ++i) {
+				if (pfds[i].fd < 0 || ! pfds[i].revents) { continue; }
+				char buf[4096];
+				ssize_t n = read(pfds[i].fd, buf, sizeof(buf));
+				if (n > 0) {
+					bufs[i]->append(buf, (size_t)n);
+				} else {
+					pfds[i].fd = -1;
+					--open_fds;
+				}
+			}
+		}
+		if (open_fds > 0) { kill(pid, SIGKILL); }
+		int status = 0;
+		if (waitpid(pid, &status, 0) == pid && WIFEXITED(status)) {
+			run.status = WEXITSTATUS(status);
+		}
+	}
+	close(out_pipe[0]);
+	close(err_pipe[0]);
+	return run;
+}
+
 //------------------------------------------------------------------------------------
-static bool test_client_calls() {
-	emit_test("VolumePluginClient: Create, Mount, Unmount and Remove, and their failures");
+static bool test_helper_calls() {
+	emit_test("condor_volume_plugin: create, mount, unmount and remove, and their failures");
+	std::string helper = helper_path();
+	if (helper.empty()) {
+		emit_comment("condor_volume_plugin was not built; skipped");
+		PASS;
+	}
 	std::string top = make_temp_dir();
 	if (top.empty()) { FAIL; }
-	FakePlugin plugin(top + "/fake.sock");
+	std::string sock = top + "/fake.sock";
+	FakePlugin plugin(sock);
 	if ( ! plugin.ok()) { FAIL; }
 
-	VolumePluginClient client(top + "/fake.sock", 1);
-	std::string err, mp, actual;
-	auto mark = [&actual](bool ok) { actual += ok ? 'T' : 'F'; };
-	mark(client.Create("v1", { { "share", "S" }, { "user", "a\"b" }, { "peer_uid", "1000" } }, err));
-	mark(client.Mount("v1", "id-1", mp, err));
-	mark(mp == "/run/fake/mnt");
-	mark(client.Unmount("v1", "id-1", err));
-	mark(client.Remove("v1", err));
-
-	struct { FakePlugin::Mode mode; const char *want; } fails[] = {
-		{ FakePlugin::Error, "VolumeDriver.Mount: volume x is busy" },
-		{ FakePlugin::Malformed, "not a JSON object" },
-		{ FakePlugin::Slow, "timed out" },
-		{ FakePlugin::Status500, "plugin broke (HTTP status 500)" },
-		{ FakePlugin::Hangup, "no complete HTTP header" },
-		{ FakePlugin::NoMountpoint, "no Mountpoint" },
+	std::string s = "--socket=" + sock;
+	std::string actual, outputs;
+	auto mark = [&](const HelperRun &r, int want_status, const char *want_out, const char *want_err) {
+		bool ok = r.status == want_status && r.out == want_out && r.err.find(want_err) != std::string::npos &&
+			(want_err[0] || r.err.empty());
+		actual += ok ? 'T' : 'F';
+		outputs += std::to_string(r.status) + " [" + r.out + "] [" + r.err + "]; ";
 	};
-	std::string errs;
+	mark(run_helper(helper, { "create", s, "--name=v1", "--opt=share=S", "--opt=user=a\"b",
+		"--opt=k=v=w", "--opt=peer_uid=1000", "--timeout=5" }), 0, "", "");
+	mark(run_helper(helper, { "mount", s, "--name=v1", "--id=id-1", "--timeout=5" }), 0, "/run/fake/mnt\n", "");
+	mark(run_helper(helper, { "unmount", s, "--name=v1", "--id=id-1", "--timeout=5" }), 0, "", "");
+	mark(run_helper(helper, { "remove", s, "--name=v1", "--timeout=5" }), 0, "", "");
+	size_t good_requests = plugin.requests().size();
+
+	struct { FakePlugin::Mode mode; int status; const char *want; } fails[] = {
+		{ FakePlugin::Error, VOLUME_PLUGIN_FAILED, "VolumeDriver.Mount: volume x is busy" },
+		{ FakePlugin::Status500, VOLUME_PLUGIN_FAILED, "plugin broke (HTTP status 500)" },
+		{ FakePlugin::Malformed, VOLUME_PLUGIN_NO_ANSWER, "not a JSON object" },
+		{ FakePlugin::Slow, VOLUME_PLUGIN_NO_ANSWER, "no answer" },
+		{ FakePlugin::Hangup, VOLUME_PLUGIN_NO_ANSWER, "VolumeDriver.Mount: " },
+		{ FakePlugin::NoMountpoint, VOLUME_PLUGIN_NO_ANSWER, "no usable Mountpoint" },
+		{ FakePlugin::Huge, VOLUME_PLUGIN_NO_ANSWER, "longer than" },
+	};
 	for (const auto &f: fails) {
 		plugin.mode(f.mode);
-		err.clear();
-		bool ok = client.Mount("v1", "id-1", mp, err);
-		mark( ! ok && err.find(f.want) != std::string::npos);
-		errs += err + "; ";
+		mark(run_helper(helper, { "mount", s, "--name=v1", "--id=id-1", "--timeout=1" }), f.status, "", f.want);
 	}
 	plugin.mode(FakePlugin::Chunked);
-	mp.clear();
-	mark(client.Mount("v1", "id-1", mp, err) && mp == "/run/fake/mnt");
-	VolumePluginClient nobody(top + "/missing.sock", 1);
-	mark( ! nobody.Remove("v1", err) && err.find("cannot connect") != std::string::npos);
-	errs += err;
+	mark(run_helper(helper, { "mount", s, "--name=v1", "--id=id-1", "--timeout=5" }), 0, "/run/fake/mnt\n", "");
+	plugin.mode(FakePlugin::Normal);
+	mark(run_helper(helper, { "remove", "--socket=" + top + "/missing.sock", "--name=v1", "--timeout=1" }),
+		VOLUME_PLUGIN_UNREACHABLE, "", "cannot connect");
+	mark(run_helper(helper, { "mount", s, "--name=v1", "--timeout=5" }), VOLUME_PLUGIN_USAGE, "", "needs --id");
+	mark(run_helper(helper, { "remove", s, "--name=v1", "--id=x", "--timeout=5" }), VOLUME_PLUGIN_USAGE, "", "no --id");
+	mark(run_helper(helper, { "remove", s, "--name=v1", "--timeout=0" }), VOLUME_PLUGIN_USAGE, "", "--timeout");
+	mark(run_helper(helper, { "remove", s, "--name=v1", "--opt=a=b", "--timeout=5" }), VOLUME_PLUGIN_USAGE, "", "unknown");
+	mark(run_helper(helper, { "frob", s }), VOLUME_PLUGIN_USAGE, "", "unknown command");
 
 	emit_input_header();
-	emit_param("calls", "Create, Mount, (Mountpoint), Unmount, Remove; Mount with replies: "
-		"Err, malformed JSON, too slow, HTTP 500, hang-up, no Mountpoint, chunked; a missing socket");
+	emit_param("calls", "create (with options), mount, unmount, remove; mount with replies: "
+		"Err, HTTP 500, malformed JSON, too slow, hang-up, no Mountpoint, too long, chunked; "
+		"a missing socket; bad arguments");
 	emit_output_expected_header();
-	std::string expected = "TTTTTTTTTTTTT";
+	std::string expected = "TTTTTTTTTTTTTTTTTT";
 	emit_retval("%s", expected.c_str());
 	emit_output_actual_header();
 	emit_retval("%s", actual.c_str());
-	emit_retval("errors: %s", errs.c_str());
+	emit_retval("outputs: %s", outputs.c_str());
 
 	std::vector<std::string> reqs = plugin.requests();
 	std::string want_reqs[] = {
-		"VolumeDriver.Create {\"Name\":\"v1\",\"Opts\":{\"share\":\"S\",\"user\":\"a\\\"b\",\"peer_uid\":\"1000\"}}",
+		"VolumeDriver.Create {\"Name\":\"v1\",\"Opts\":{\"share\":\"S\",\"user\":\"a\\\"b\",\"k\":\"v=w\",\"peer_uid\":\"1000\"}}",
 		"VolumeDriver.Mount {\"Name\":\"v1\",\"ID\":\"id-1\"}",
 		"VolumeDriver.Unmount {\"Name\":\"v1\",\"ID\":\"id-1\"}",
 		"VolumeDriver.Remove {\"Name\":\"v1\"}",
 	};
-	bool reqs_ok = reqs.size() >= 4;
+	bool reqs_ok = good_requests == 4 && reqs.size() >= 4;
 	for (size_t i = 0; reqs_ok && i < 4; ++i) {
 		if (reqs[i] != want_reqs[i]) {
 			emit_retval("request %zu: %s", i, reqs[i].c_str());
@@ -462,9 +556,14 @@ get_file(const std::string &path)
 
 //------------------------------------------------------------------------------------
 static bool test_record_cleanup() {
-	emit_test("WritePluginVolumeRecord() and CleanupPluginVolumeRecord()");
+	emit_test("WritePluginVolumeRecord() and condor_volume_plugin cleanup");
 	if (getuid() != 0) {
 		emit_comment("not root: the record must belong to root; skipped");
+		PASS;
+	}
+	std::string helper = helper_path();
+	if (helper.empty()) {
+		emit_comment("condor_volume_plugin was not built; skipped");
 		PASS;
 	}
 	std::string top = make_temp_dir();
@@ -493,10 +592,13 @@ static bool test_record_cleanup() {
 		mkdir((dir + "/t1").c_str(), 0755) == 0 && mkdir((dir + "/t1/t1").c_str(), 0755) == 0;
 	if ( ! wrote) { FAIL; }
 
-	VolumePluginPaths paths;
-	paths.sockets = top + "/run";
-	paths.specs = {};
-	bool none_left = CleanupPluginVolumeRecord(top, 0, 0, 1, paths);
+	auto cleanup = [&](const std::string &slot_dir) {
+		return run_helper(helper, { "cleanup", "--slot-dir=" + slot_dir, "--trusted-uid=0",
+			"--trusted-gid=0", "--timeout=1", "--plugin-sockets=" + top + "/run",
+			"--plugin-specs=" + top + "/nospecs" }).status;
+	};
+	int cleanup_status = cleanup(top);
+	bool none_left = cleanup_status == VOLUME_PLUGIN_OK;
 	std::vector<std::string> reqs = plugin.requests();
 	std::string actual;
 	for (const auto &r: reqs) {
@@ -516,10 +618,10 @@ static bool test_record_cleanup() {
 	std::string other = top + "/other";
 	bool ignored = mkdir(other.c_str(), 0755) == 0 && mkdir((other + "/htcondor").c_str(), 0755) == 0 &&
 		symlink(dir.c_str(), (other + "/htcondor/vm-volumes").c_str()) == 0 &&
-		CleanupPluginVolumeRecord(other, 0, 0, 1, paths);
+		cleanup(other) == VOLUME_PLUGIN_OK;
 	unlink((other + "/htcondor/vm-volumes").c_str());
 	ignored = ignored && chmod((top + "/htcondor").c_str(), 0777) == 0 &&
-		CleanupPluginVolumeRecord(top, 0, 0, 1, paths) && ! HasPluginVolumeRecord(top, 0, 0);
+		cleanup(top) == VOLUME_PLUGIN_OK && ! HasPluginVolumeRecord(top, 0, 0);
 	chmod((top + "/htcondor").c_str(), 0755);
 	ignored = ignored && plugin.requests().size() == reqs.size() && HasPluginVolumeRecord(top, 0, 0);
 
@@ -535,8 +637,9 @@ static bool test_record_cleanup() {
 	emit_retval("%s volumes left: %s files: %s; others ignored", expected.c_str(), expected_left.c_str(),
 		expected_files.c_str());
 	emit_output_actual_header();
-	emit_retval("%s volumes %s: %s files: %s; others %s", actual.c_str(), none_left ? "not left" : "left",
-		left.c_str(), files.c_str(), ignored ? "ignored" : "not ignored");
+	emit_retval("%s volumes %s (status %d): %s files: %s; others %s", actual.c_str(),
+		none_left ? "not left" : "left", cleanup_status, left.c_str(), files.c_str(),
+		ignored ? "ignored" : "not ignored");
 
 	for (const char *f: { "/plugin-volumes", "/lock@t1", "/lock@t4", "/lock@t5", "/t1/t1", "/t1" }) {
 		unlink((dir + f).c_str());
@@ -548,40 +651,43 @@ static bool test_record_cleanup() {
 	rmdir(other.c_str());
 	rmdir((top + "/run").c_str());
 	rmdir(top.c_str());
-	if (actual != expected || none_left || left != expected_left || files != expected_files || ! ignored) { FAIL; }
+	if (actual != expected || cleanup_status != VOLUME_PLUGIN_LEFT || left != expected_left ||
+		files != expected_files || ! ignored) { FAIL; }
 	PASS;
 }
 
 //------------------------------------------------------------------------------------
 static bool test_cleanup_command() {
-	emit_test("CleanupPluginVolumesCommand() checks its arguments");
+	emit_test("condor_volume_plugin cleanup checks its arguments");
+	std::string helper = helper_path();
+	if (helper.empty()) {
+		emit_comment("condor_volume_plugin was not built; skipped");
+		PASS;
+	}
 	std::string top = make_temp_dir();
 	if (top.empty()) { FAIL; }
-	std::string slot = "--cleanup-plugin-volumes=" + top;
+	std::string slot = "--slot-dir=" + top;
 	std::vector<std::vector<std::string>> cases = {
 		{ slot, "--trusted-uid=0", "--trusted-gid=0", "--timeout=1" },
 		{ slot, "--trusted-uid=0", "--trusted-gid=0" },
-		{ "--cleanup-plugin-volumes=rel", "--trusted-uid=0", "--trusted-gid=0", "--timeout=1" },
+		{ "--slot-dir=rel", "--trusted-uid=0", "--trusted-gid=0", "--timeout=1" },
 		{ slot, "--trusted-uid=-1", "--trusted-gid=0", "--timeout=1" },
 		{ slot, "--trusted-uid=0", "--trusted-gid=0", "--timeout=0" },
 		{ slot, "--trusted-uid=0", "--trusted-gid=0", "--timeout=1", "--other=1" },
 		{ slot, "--trusted-uid=0", "--trusted-gid=0", "--timeout=1", slot },
+		{ slot, "--trusted-uid=0", "--trusted-gid=0", "--timeout=1", "--socket=/x" },
 	};
 	std::string actual;
 	for (auto &c: cases) {
-		std::vector<char *> argv;
-		std::string me = "test";
-		argv.push_back(me.data());
-		for (auto &a: c) { argv.push_back(a.data()); }
-		argv.push_back(nullptr);
-		actual += std::to_string(CleanupPluginVolumesCommand((int)argv.size() - 1, argv.data(), "test"));
+		c.insert(c.begin(), "cleanup");
+		actual += std::to_string(run_helper(helper, c).status);
 	}
 	rmdir(top.c_str());
 	// With no record, the first is 0 as root and 2 otherwise.
-	std::string expected = std::string(getuid() == 0 ? "0" : "2") + "222222";
+	std::string expected = std::string(getuid() == 0 ? "0" : "2") + "2222222";
 	emit_input_header();
 	emit_param("arguments", "good (no record); no --timeout; relative directory; uid -1; timeout 0; "
-		"an unknown option; the directory twice");
+		"an unknown option; the directory twice; --socket");
 	emit_output_expected_header();
 	emit_retval("%s", expected.c_str());
 	emit_output_actual_header();
@@ -645,12 +751,28 @@ static bool test_lockout() {
 	// Held by a child of the job's user, as virtiofsd holds it, and by
 	// its own child.
 	pid_t child = hold_lock(lock, job_uid);
+	int status = 0;
+	char link[PATH_MAX];
+	if (child > 0 && getuid() == 0 &&
+		readlink(("/proc/" + std::to_string(child) + "/fd/0").c_str(), link, sizeof(link)) < 0) {
+		// Without CAP_SYS_PTRACE, root cannot see what other users'
+		// processes have open.
+		emit_comment("cannot read /proc/<pid>/fd of another user's process; skipped");
+		kill(-child, SIGKILL);
+		waitpid(child, &status, 0);
+		close(fd);
+		unlink(lock.c_str());
+		rmdir(top.c_str());
+		PASS;
+	}
 	bool held = child > 0 && flock(fd, LOCK_EX | LOCK_NB) != 0;
 	err.clear();
 	bool held_ok = child > 0 && LockOutVolumeUsers(fd, "tag", job_uid, 5, err);
-	int status = 0;
+	if (child > 0 && ! held_ok) {
+		kill(-child, SIGKILL);
+	}
 	bool killed = child > 0 && waitpid(child, &status, 0) == child &&
-		WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+		WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL && held_ok;
 	flock(fd, LOCK_UN);
 
 	// Held by another user's process: not killed, so not locked.
@@ -684,14 +806,14 @@ static bool test_lockout() {
 
 //------------------------------------------------------------------------------------
 bool FTEST_volume_plugin() {
-	emit_function("htcondor::VolumePluginClient / FindVolumePlugin / ParseVolumePluginOptions");
+	emit_function("condor_volume_plugin / FindVolumePlugin / ParseVolumePluginOptions");
 	emit_comment("Docker volume plugins for VM universe volumes.");
 
 	FunctionDriver driver;
 	driver.register_function(test_parse_options);
 	driver.register_function(test_resolve_plugin_volume);
 #if !defined(WIN32)
-	driver.register_function(test_client_calls);
+	driver.register_function(test_helper_calls);
 	driver.register_function(test_find_plugin);
 	driver.register_function(test_record_lines);
 	driver.register_function(test_record_cleanup);

@@ -20,9 +20,10 @@
 #ifndef _CONDOR_VOLUME_PLUGIN_H
 #define _CONDOR_VOLUME_PLUGIN_H
 
-// A client for Docker volume plugins (the VolumeDriver protocol of
+// Support for Docker volume plugins (the VolumeDriver protocol of
 // https://docs.docker.com/engine/extend/plugins_volume/), for plugins
-// that listen on a Unix socket and are not managed by Docker.
+// that listen on a Unix socket and are not managed by Docker.  The calls
+// themselves are made by condor_volume_plugin.
 
 #include <string>
 #include <string_view>
@@ -84,33 +85,6 @@ struct VolumePluginPaths {
 bool FindVolumePlugin(const std::string &name, std::string &socket_path,
 	std::string &err, const VolumePluginPaths &paths = VolumePluginPaths());
 
-// Calls on one plugin.  Each call connects to the socket, sends one HTTP
-// POST, and fails if the whole exchange takes longer than timeout
-// seconds, if the reply is not HTTP status 200 with a JSON object, or if
-// the object's Err is not empty.  Each blocks the calling thread.
-class VolumePluginClient {
-public:
-	VolumePluginClient(const std::string &socket_path, int timeout)
-		: m_socket(socket_path), m_timeout(timeout) {}
-
-	void setTimeout(int timeout) { m_timeout = timeout; }
-
-	bool Create(const std::string &name,
-		const std::vector<std::pair<std::string, std::string>> &opts, std::string &err);
-	bool Mount(const std::string &name, const std::string &id,
-		std::string &mountpoint, std::string &err);
-	bool Unmount(const std::string &name, const std::string &id, std::string &err);
-	bool Remove(const std::string &name, std::string &err);
-
-	// POSTs body to /<method> and returns the reply's body.
-	bool Call(const std::string &method, const std::string &body,
-		std::string &reply, std::string &err);
-
-private:
-	std::string m_socket;
-	int m_timeout;
-};
-
 // Takes an exclusive lock on lock_fd, the lock file of the volume for
 // tag.  If other processes hold the file's lock, kills (SIGKILL) every
 // process whose user ids are all job_uid and that has a file of that name
@@ -138,25 +112,29 @@ int OpenPluginVolumeDir(const std::string &slot_dir, uid_t trusted_uid, gid_t tr
 // Whether slot_dir has a record (see OpenPluginVolumeDir()).
 bool HasPluginVolumeRecord(const std::string &slot_dir, uid_t trusted_uid, gid_t trusted_gid);
 
-// For each volume in the record below slot_dir, if there is one: locks
-// out (see LockOutVolumeUsers) the processes that still serve it, then
-// unmounts and removes it.  A volume that cannot be locked out is not
-// unmounted, and a volume that cannot be unmounted is not removed; both
-// stay in the record, with their lock files, as does a volume whose
-// removal failed.  The record is removed when no volume is left.  Each
-// call to a plugin has timeout seconds.  Returns false if volumes are
-// left.  Must be called as root.
-bool CleanupPluginVolumeRecord(const std::string &slot_dir, uid_t trusted_uid,
-	gid_t trusted_gid, int timeout, const VolumePluginPaths &paths = VolumePluginPaths());
+// Reads the record in directory dir_fd (see OpenPluginVolumeDir()) into
+// vols, skipping bad lines.  No record is an empty one.  Fails, with err
+// set, if the record is not a regular file that only root can write.
+bool ReadPluginVolumeRecord(int dir_fd, std::vector<PluginVolumeRecord> &vols, std::string &err);
 
-// condor_virtiofs_launcher --cleanup-plugin-volumes=SLOT_DIR
-//     --trusted-uid=C --trusted-gid=D --timeout=SECONDS
-// which the condor_startd runs as root: CleanupPluginVolumeRecord() for
-// SLOT_DIR, C and D, with SECONDS for each call to a plugin.  Takes the
-// arguments from argv[1], and returns the exit status: 0 if no volume is
-// left, 3 if some are, and 2 (with a message, prefixed with me, on
-// stderr) for bad arguments or if not run as root.
-int CleanupPluginVolumesCommand(int argc, char *argv[], const char *me);
+// Sets path to $(LIBEXEC)/condor_volume_plugin, and returns whether it
+// is executable.  HTCondor calls volume plugins only through it.
+bool FindVolumePluginHelper(std::string &path);
+
+// The exit statuses of condor_volume_plugin.
+enum VolumePluginHelperStatus {
+	VOLUME_PLUGIN_OK = 0,
+	// The plugin answered the call with an error.
+	VOLUME_PLUGIN_FAILED = 1,
+	// Bad arguments, or not run as root.
+	VOLUME_PLUGIN_USAGE = 2,
+	// The plugin could not be reached.
+	VOLUME_PLUGIN_UNREACHABLE = 3,
+	// The plugin gave no usable answer in time.
+	VOLUME_PLUGIN_NO_ANSWER = 4,
+	// cleanup: some volumes are left.
+	VOLUME_PLUGIN_LEFT = 5,
+};
 
 #endif // !WIN32
 

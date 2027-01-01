@@ -1243,6 +1243,7 @@ rm -rf %{buildroot}
 %_sbindir/condor_vm-gahp
 %_libexecdir/condor/libvirt_simple_script.awk
 %_libexecdir/condor/condor_virtiofs_launcher
+%_libexecdir/condor/condor_volume_plugin
 
 %endif
 #################
