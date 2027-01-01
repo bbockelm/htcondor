@@ -117,10 +117,9 @@ bool WritePluginVolumeRecord(int dir_fd, const std::vector<PluginVolumeRecord> &
 // Opens <slot_dir>/htcondor/plugin-volumes, the directory of the record,
 // if <slot_dir>/htcondor and every directory above it can be changed only
 // by root and trusted_uid (or groups root and trusted_gid), and
-// plugin-volumes is
-// a directory that root owns and only root can write.  Returns -1 if it
-// does not exist or is not such a directory (err says which, or is empty
-// if it does not exist).  Must be called as root.
+// plugin-volumes is a directory that root owns and only root can write.
+// Returns -1 if it does not exist or is not such a directory (err says
+// which, or is empty if it does not exist).  Must be called as root.
 int OpenPluginVolumeDir(const std::string &slot_dir, uid_t trusted_uid, gid_t trusted_gid,
 	std::string &err);
 
