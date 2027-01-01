@@ -158,6 +158,11 @@ enum VolumePluginHelperStatus {
 	VOLUME_PLUGIN_LEFT = 5,
 };
 
+// Whether a create that ended with condor_volume_plugin exit status
+// status left no volume to remove: the plugin answered with an error, or
+// was never called.
+bool PluginCreateLeftNoVolume(int status);
+
 #endif // !WIN32
 
 // Removes everything in slot_dir except htcondor/plugin-volumes, which

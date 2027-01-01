@@ -433,10 +433,11 @@ static bool test_helper_calls() {
 	mark(run_helper(helper, { "unmount", s, "--name=v1", "--id=id-1", "--timeout=5" }), 0, "", "");
 	mark(run_helper(helper, { "remove", s, "--name=v1", "--timeout=5" }), 0, "", "");
 	size_t good_requests = plugin.requests().size();
-	// A volume the plugin no longer has counts as unmounted and removed;
-	// one it has does not.
+	// A failed Unmount of a volume the plugin no longer has stands; a
+	// failed Remove of it counts as done.
 	plugin.gone("v9");
-	mark(run_helper(helper, { "unmount", s, "--name=v9", "--id=id-9", "--timeout=5" }), 0, "", "");
+	mark(run_helper(helper, { "unmount", s, "--name=v9", "--id=id-9", "--timeout=5" }), VOLUME_PLUGIN_FAILED,
+		"", "no such volume: v9");
 	mark(run_helper(helper, { "remove", s, "--name=v9", "--timeout=5" }), 0, "", "");
 	mark(run_helper(helper, { "unmount", s, "--name=busy", "--id=id-b", "--timeout=5" }), VOLUME_PLUGIN_FAILED,
 		"", "volume busy is in use");
@@ -468,7 +469,7 @@ static bool test_helper_calls() {
 	emit_input_header();
 	emit_param("calls", "create (with options), mount, unmount, remove; mount with replies: "
 		"Err, HTTP 500, malformed JSON, too slow, hang-up, no Mountpoint, too long, chunked; "
-		"unmount and remove of a volume the plugin does not have, unmount of one it has that fails; "
+		"unmount (fails) and remove (done) of a volume the plugin does not have, unmount of one it has that fails; "
 		"a missing socket; bad arguments");
 	emit_output_expected_header();
 	std::string expected = "TTTTTTTTTTTTTTTTTTTTT";
@@ -493,6 +494,51 @@ static bool test_helper_calls() {
 	}
 	rmdir(top.c_str());
 	if (actual != expected || ! reqs_ok) { FAIL; }
+	PASS;
+}
+
+//------------------------------------------------------------------------------------
+static bool test_create_left_no_volume() {
+	emit_test("Which failed creates leave no volume to remove");
+	std::string helper = helper_path();
+	if (helper.empty()) {
+		emit_comment("condor_volume_plugin was not built; skipped");
+		PASS;
+	}
+	std::string top = make_temp_dir();
+	if (top.empty()) { FAIL; }
+	std::string sock = top + "/fake.sock";
+	FakePlugin plugin(sock);
+	if ( ! plugin.ok()) { FAIL; }
+
+	std::string s = "--socket=" + sock;
+	std::string actual;
+	auto mark = [&](const char *what, const HelperRun &r) {
+		formatstr_cat(actual, "%s %d %s; ", what, r.status, PluginCreateLeftNoVolume(r.status) ? "none" : "remove");
+	};
+	plugin.mode(FakePlugin::Error);
+	mark("error", run_helper(helper, { "create", s, "--name=v1", "--timeout=1" }));
+	plugin.mode(FakePlugin::Status500);
+	mark("500", run_helper(helper, { "create", s, "--name=v1", "--timeout=1" }));
+	plugin.mode(FakePlugin::Slow);
+	mark("slow", run_helper(helper, { "create", s, "--name=v1", "--timeout=1" }));
+	plugin.mode(FakePlugin::Hangup);
+	mark("hangup", run_helper(helper, { "create", s, "--name=v1", "--timeout=1" }));
+	plugin.mode(FakePlugin::Normal);
+	mark("unreachable", run_helper(helper, { "create", "--socket=" + top + "/missing.sock", "--name=v1",
+		"--timeout=1" }));
+	mark("usage", run_helper(helper, { "create", s, "--name=v1", "--id=x", "--timeout=1" }));
+	mark("ok", run_helper(helper, { "create", s, "--name=v1", "--timeout=1" }));
+	std::string expected = "error 1 none; 500 1 none; slow 4 remove; hangup 4 remove; unreachable 3 remove; "
+		"usage 2 none; ok 0 remove; ";
+	emit_input_header();
+	emit_param("creates", "Err, HTTP 500, too slow, hang-up, a missing socket, bad arguments, success");
+	emit_output_expected_header();
+	emit_retval("%s", expected.c_str());
+	emit_output_actual_header();
+	emit_retval("%s", actual.c_str());
+	rmdir(top.c_str());
+	if (actual != expected) { FAIL; }
 	PASS;
 }
 
@@ -739,10 +785,10 @@ static bool test_record_cleanup() {
 		"another record in format 2");
 	emit_output_expected_header();
 	std::string expected = "VolumeDriver.Unmount v1;VolumeDriver.Remove v1;VolumeDriver.Remove v2;"
-		"VolumeDriver.Unmount busy;VolumeDriver.List;VolumeDriver.Remove busy;VolumeDriver.Remove v7;"
-		"VolumeDriver.Unmount v8;VolumeDriver.List;VolumeDriver.Remove v8;VolumeDriver.List;"
+		"VolumeDriver.Unmount busy;VolumeDriver.Remove busy;VolumeDriver.Remove v7;"
+		"VolumeDriver.Unmount v8;VolumeDriver.Remove v8;VolumeDriver.List;"
 		"VolumeDriver.Remove v9;VolumeDriver.List;"
-		"VolumeDriver.Unmount stuck;VolumeDriver.List;VolumeDriver.Remove stuck;VolumeDriver.List;";
+		"VolumeDriver.Unmount stuck;VolumeDriver.Remove stuck;VolumeDriver.List;";
 	std::string expected_left = "htcondor-plugin-volumes 1\n"
 		"kind=vm driver=gone name=v3 id=id-3 tag=t3 uid=4242 state=mounted\n"
 		"kind=vm driver=fake name=v4 id=id-4 tag=t4 uid=4242 state=mounted\n"
@@ -1175,6 +1221,7 @@ bool FTEST_volume_plugin() {
 	driver.register_function(test_resolve_plugin_volume);
 #if !defined(WIN32)
 	driver.register_function(test_helper_calls);
+	driver.register_function(test_create_left_no_volume);
 	driver.register_function(test_find_plugin);
 	driver.register_function(test_record_lines);
 	driver.register_function(test_record_cleanup);

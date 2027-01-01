@@ -552,6 +552,12 @@ FindVolumePluginHelper(std::string &path)
 	return access(path.c_str(), X_OK) == 0;
 }
 
+bool
+PluginCreateLeftNoVolume(int status)
+{
+	return status == VOLUME_PLUGIN_FAILED || status == VOLUME_PLUGIN_USAGE;
+}
+
 #endif // !WIN32
 
 #if !defined(WIN32)

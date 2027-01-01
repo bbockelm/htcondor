@@ -28,9 +28,9 @@
 //   condor_volume_plugin cleanup --slot-dir=DIR --trusted-uid=UID --trusted-gid=GID
 //       --timeout=SECS [--plugin-sockets=DIR] [--plugin-specs=DIR]...
 //
-// mount prints the volume's Mountpoint on stdout.  An unmount or remove
-// that fails counts as done if the plugin's VolumeDriver.List does not
-// have the volume.  cleanup, which must run as root, locks out, unmounts
+// mount prints the volume's Mountpoint on stdout.  A remove that fails
+// counts as done if the plugin's VolumeDriver.List does not have the
+// volume.  cleanup, which must run as root, locks out, unmounts
 // and removes the volumes in the record below DIR (see volume_plugin.h),
 // each call with SECS, and keeps in the record the volumes it could not
 // remove.  Errors go to stderr, one line each.  The exit status is a
@@ -262,33 +262,28 @@ plugin_lacks(const std::string &sock, const std::string &name, long timeout)
 	return true;
 }
 
-// Calls method (Unmount or Remove) for volume name.  If that fails and
-// the plugin does not have the volume, that counts as done.
+// A failed Unmount stands, whether or not the plugin still has the volume.
 static int
-plugin_end(const std::string &sock, const char *method, const std::string &name,
-	const std::string *id, long timeout, std::string &err)
+plugin_unmount(const std::string &sock, const std::string &name, const std::string &id,
+	long timeout, std::string &err)
 {
 	picojson::object obj;
-	int rc = call(sock, method, name_body(name, id), timeout, obj, err);
+	return call(sock, "VolumeDriver.Unmount", name_body(name, &id), timeout, obj, err);
+}
+
+// If the Remove fails and the plugin does not have the volume, that
+// counts as done.
+static int
+plugin_remove(const std::string &sock, const std::string &name, long timeout, std::string &err)
+{
+	picojson::object obj;
+	int rc = call(sock, "VolumeDriver.Remove", name_body(name, nullptr), timeout, obj, err);
 	if (rc != VOLUME_PLUGIN_OK && rc != VOLUME_PLUGIN_UNREACHABLE && plugin_lacks(sock, name, timeout)) {
 		dprintf(D_ALWAYS, "The plugin no longer has volume %s (%s)\n", name.c_str(), one_line(err).c_str());
 		err.clear();
 		return VOLUME_PLUGIN_OK;
 	}
 	return rc;
-}
-
-static int
-plugin_unmount(const std::string &sock, const std::string &name, const std::string &id,
-	long timeout, std::string &err)
-{
-	return plugin_end(sock, "VolumeDriver.Unmount", name, &id, timeout, err);
-}
-
-static int
-plugin_remove(const std::string &sock, const std::string &name, long timeout, std::string &err)
-{
-	return plugin_end(sock, "VolumeDriver.Remove", name, nullptr, timeout, err);
 }
 
 // For each volume in the record below slot_dir: locks out the processes
