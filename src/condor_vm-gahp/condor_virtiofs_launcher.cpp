@@ -186,6 +186,13 @@ enter_namespaces(bool sandbox, std::string &err)
 	return true;
 }
 
+#ifndef ST_NOSYMFOLLOW
+#define ST_NOSYMFOLLOW 0x2000
+#endif
+#ifndef MS_NOSYMFOLLOW
+#define MS_NOSYMFOLLOW 256
+#endif
+
 // Bind-mounts args.plugin_mountpoint on <shared dir>/<plugin dir>, in the
 // mount namespace enter_namespaces() made.  Runs as root; the descriptors
 // are opened in the new namespace, where the mounts are.
@@ -270,6 +277,7 @@ bind_plugin_mountpoint(const VirtiofsLauncherArgs &args, std::string &err)
 		const struct { unsigned long st, ms; } flag_map[] = {
 			{ ST_RDONLY, MS_RDONLY }, { ST_NOEXEC, MS_NOEXEC }, { ST_NOATIME, MS_NOATIME },
 			{ ST_NODIRATIME, MS_NODIRATIME }, { ST_RELATIME, MS_RELATIME },
+			{ ST_NOSYMFOLLOW, MS_NOSYMFOLLOW },
 		};
 		for (const auto &f: flag_map) {
 			if (sv.f_flag & f.st) {

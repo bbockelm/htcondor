@@ -21,6 +21,7 @@
 #define _CONDOR_PLUGIN_VOLUMES_H
 
 #include "mount_volumes.h"
+#include "volume_plugin.h"
 
 #include <string>
 #include <vector>
@@ -93,8 +94,10 @@ private:
 		std::string name;
 		std::string id;
 		std::string tag;
+		// What the record says.
+		htcondor::PluginVolumeState state{htcondor::PluginVolumeState::Creating};
+		// Needs an Unmount.
 		bool mounted{false};
-		bool unmounted{false};
 		// Not locked out or not unmounted, or not removed.
 		bool left{false};
 		int lock_fd{-1};

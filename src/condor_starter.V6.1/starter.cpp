@@ -4305,7 +4305,8 @@ Starter::removeTempExecuteDir([[maybe_unused]] int& exit_code, const char * move
 		} else if (plugin_volumes_left) {
 			dprintf(D_ALWAYS, "Removing %s, except the record of the volumes from plugins that are left\n",
 				execute_dir.GetFullPath());
-			if ( ! htcondor::RemoveSlotDirExceptPluginVolumes(execute_dir.GetFullPath())) {
+			if ( ! htcondor::RemoveSlotDirExceptPluginVolumes(execute_dir.GetFullPath(), get_condor_uid(),
+					get_condor_gid())) {
 				has_failed = true;
 			}
 		} else {

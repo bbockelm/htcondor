@@ -37,10 +37,15 @@
 static const int PLUGIN_VOLUME_CLEANUP_TIMEOUT = 20;
 static const int PLUGIN_VOLUME_HELPER_TIMEOUT = 600;
 
+// What a slot directory with such volumes is renamed to while they are
+// removed: <name>.cleanup-<n>.
+static const char * const SLOT_DIR_ASIDE = ".cleanup-";
+
 struct PluginVolumeHelper {
 	std::string slot_dir;
+	std::string name;
 	int timer{-1};
-	std::function<void(bool)> done;
+	std::function<void(const std::string &, bool)> done;
 };
 static std::map<int, PluginVolumeHelper> PluginVolumeHelpers;
 static int PluginVolumeHelperReaper = -1;
@@ -70,20 +75,55 @@ reap_plugin_volume_helper(int pid, int status)
 		dprintf(D_ALWAYS, "Volumes from plugins are left below %s (helper exit status %d)\n",
 			helper.slot_dir.c_str(), status);
 	}
-	helper.done(left);
+	helper.done(helper.name, left);
 	return 0;
 }
 
-// If slot_dir has a record of volumes from plugins, starts the helper
-// that removes them and returns true; when the helper exits, done(left)
-// is called, with left true if volumes are left.  Returns false if there
-// is no record.
-static bool
-start_plugin_volume_cleanup(const std::string &slot_dir, std::function<void(bool)> done)
+// Renames slot directory name in exec_path to name.cleanup-<n>, so that a
+// new starter may use the name.  Returns the new name, or name if it is
+// already such a name or cannot be renamed.
+static std::string
+set_slot_dir_aside(const std::string &exec_path, const std::string &name)
 {
+	if (name.find(SLOT_DIR_ASIDE) != std::string::npos) {
+		return name;
+	}
+	std::string from, to;
+	dircat(exec_path.c_str(), name.c_str(), from);
+	TemporaryPrivSentry sentry(PRIV_ROOT);
+	for (int n = 1; n <= 1000; ++n) {
+		std::string aside;
+		formatstr(aside, "%s%s%d", name.c_str(), SLOT_DIR_ASIDE, n);
+		dircat(exec_path.c_str(), aside.c_str(), to);
+		struct stat st;
+		if (lstat(to.c_str(), &st) == 0) {
+			continue;
+		}
+		if (errno == ENOENT && rename(from.c_str(), to.c_str()) == 0) {
+			return aside;
+		}
+		break;
+	}
+	dprintf(D_ALWAYS, "Cannot rename %s to %s: %s\n", from.c_str(), to.c_str(), strerror(errno));
+	return name;
+}
+
+// If slot directory name in exec_path has a record of volumes from
+// plugins, renames it aside (see set_slot_dir_aside()), starts the helper
+// that removes them and returns true; when the helper exits, done(name,
+// left) is called with the directory's new name, and left true if volumes
+// are left.  Returns false if there is no record.
+static bool
+start_plugin_volume_cleanup(const std::string &exec_path, const std::string &name,
+	std::function<void(const std::string &, bool)> done)
+{
+	std::string slot_dir;
+	dircat(exec_path.c_str(), name.c_str(), slot_dir);
 	if ( ! htcondor::HasPluginVolumeRecord(slot_dir, get_condor_uid(), get_condor_gid())) {
 		return false;
 	}
+	std::string aside = set_slot_dir_aside(exec_path, name);
+	dircat(exec_path.c_str(), aside.c_str(), slot_dir);
 	std::string helper_path;
 	bool have_helper = htcondor::FindVolumePluginHelper(helper_path);
 	if (PluginVolumeHelperReaper < 0) {
@@ -106,12 +146,13 @@ start_plugin_volume_cleanup(const std::string &slot_dir, std::function<void(bool
 	if (pid == FALSE) {
 		dprintf(D_ALWAYS, "Cannot run %s to remove the volumes from plugins below %s: %s\n",
 			helper_path.c_str(), slot_dir.c_str(), have_helper ? create_err.c_str() : "not executable");
-		done(true);
+		done(aside, true);
 		return true;
 	}
 	dprintf(D_ALWAYS, "Removing the volumes from plugins below %s (helper pid %d)\n", slot_dir.c_str(), pid);
 	PluginVolumeHelper &helper = PluginVolumeHelpers[pid];
 	helper.slot_dir = slot_dir;
+	helper.name = aside;
 	helper.done = std::move(done);
 	helper.timer = daemonCore->Register_Timer(PLUGIN_VOLUME_HELPER_TIMEOUT,
 		[pid](int) {
@@ -134,7 +175,7 @@ remove_slot_dir(const std::string &slot_dir, bool volumes_left)
 	if (volumes_left) {
 		dprintf(D_ALWAYS, "Removing %s, except the record of the volumes from plugins that are left\n",
 			slot_dir.c_str());
-		htcondor::RemoveSlotDirExceptPluginVolumes(slot_dir);
+		htcondor::RemoveSlotDirExceptPluginVolumes(slot_dir, get_condor_uid(), get_condor_gid());
 		return;
 	}
 	Directory dir(slot_dir.c_str(), PRIV_ROOT);
@@ -389,15 +430,29 @@ cleanup_execute_dirs(const std::string &exec_path)
 #else
 		Directory execute_dir(exec_path.c_str(), PRIV_ROOT);
 
+		// A directory with volumes from plugins that a job's starter left
+		// goes once a helper has removed them.
+		std::vector<std::string> with_volumes;
 		execute_dir.Rewind();
-		while (execute_dir.Next()) {
+		const char *name;
+		while ((name = execute_dir.Next())) {
 			check_recovery_file(execute_dir.GetFullPath(), true);
-			// A directory with volumes from plugins that a job's
-			// starter left goes once a helper has removed them.
-			std::string path = execute_dir.GetFullPath();
-			if ( ! start_plugin_volume_cleanup(path,
-					[path](bool left) { remove_slot_dir(path, left); })) {
+			if (htcondor::HasPluginVolumeRecord(execute_dir.GetFullPath(), get_condor_uid(), get_condor_gid())) {
+				with_volumes.emplace_back(name);
+			} else {
 				execute_dir.Remove_Current_File();
+			}
+		}
+		for (const auto &dir_name: with_volumes) {
+			if ( ! start_plugin_volume_cleanup(exec_path, dir_name,
+					[exec_path](const std::string &aside, bool left) {
+						std::string path;
+						remove_slot_dir(dircat(exec_path.c_str(), aside.c_str(), path), left);
+					})) {
+				Directory again(exec_path.c_str(), PRIV_ROOT);
+				if (again.Find_Named_Entry(dir_name.c_str())) {
+					again.Remove_Current_File();
+				}
 			}
 		}
 #endif
@@ -470,8 +525,8 @@ retry_cleanup_logical_volume(const std::string& lv_name, int options, int& err) 
 	return success;
 }
 
-static void finish_cleanup_execute_dir(int pid, const char *exec_path, const char *lv_name,
-	bool remove_exec_path, bool lv_encrypted, bool volumes_left);
+static void finish_cleanup_execute_dir(const std::string &pid_dir, const char *exec_path,
+	const char *lv_name, bool remove_exec_path, bool lv_encrypted, bool volumes_left);
 
 void
 cleanup_execute_dir(int pid, const char *exec_path, const char * lv_name, bool remove_exec_path, bool abnormal_exit, bool lv_encrypted)
@@ -518,25 +573,25 @@ cleanup_execute_dir(int pid, const char *exec_path, const char * lv_name, bool r
 	std::string exec_dir = exec_path;
 	std::string lv = lv_name ? lv_name : "";
 	bool has_lv = lv_name != nullptr;
-	if (start_plugin_volume_cleanup(pid_dir_path,
-			[=](bool left) {
-				finish_cleanup_execute_dir(pid, exec_dir.c_str(), has_lv ? lv.c_str() : nullptr,
+	if (start_plugin_volume_cleanup(exec_dir, pid_dir,
+			[=](const std::string &aside, bool left) {
+				finish_cleanup_execute_dir(aside, exec_dir.c_str(), has_lv ? lv.c_str() : nullptr,
 					remove_exec_path, lv_encrypted, left);
 			})) {
 		return;
 	}
 #endif
-	finish_cleanup_execute_dir(pid, exec_path, lv_name, remove_exec_path, lv_encrypted, false);
+	finish_cleanup_execute_dir(pid_dir, exec_path, lv_name, remove_exec_path, lv_encrypted, false);
 }
 
 // The rest of cleanup_execute_dir(), after any volumes from plugins are
-// removed; volumes_left says whether some are left.
+// removed from slot directory pid_dir in exec_path; volumes_left says
+// whether some are left.
 static void
-finish_cleanup_execute_dir(int pid, const char *exec_path, const char *lv_name, bool remove_exec_path,
-	bool lv_encrypted, [[maybe_unused]] bool volumes_left)
+finish_cleanup_execute_dir(const std::string &pid_dir, const char *exec_path, const char *lv_name,
+	bool remove_exec_path, bool lv_encrypted, [[maybe_unused]] bool volumes_left)
 {
-	std::string	pid_dir, dirbuf;
-	formatstr(pid_dir, "dir_%d", pid );
+	std::string dirbuf;
 	const char * pid_dir_path = dirscat(exec_path, pid_dir.c_str(), dirbuf);
 
 	auto * volman = resmgr->getVolumeManager();

@@ -87,10 +87,46 @@ make_root_dir(int dir_fd, const std::string &dir, const std::string &name, std::
 	return fd;
 }
 
+// A run of condor_volume_plugin: its stdout is read through pgm, and its
+// stderr goes to the unlinked file err_fd.
+struct HelperRun {
+	MyPopenTimer pgm;
+	int err_fd{-1};
+	HelperRun() = default;
+	HelperRun(const HelperRun &) = delete;
+	HelperRun &operator=(const HelperRun &) = delete;
+	~HelperRun() {
+		if (err_fd >= 0) {
+			close(err_fd);
+		}
+	}
+};
+
+// Opens a new file in dir_fd for a helper's stderr, and unlinks it.
+static int
+open_stderr_file(int dir_fd)
+{
+	static unsigned serial = 0;
+	for (int i = 0; i < 100; ++i) {
+		std::string name;
+		formatstr(name, "stderr.%d.%u", (int)getpid(), serial++);
+		int fd = openat(dir_fd, name.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+		if (fd >= 0) {
+			unlinkat(dir_fd, name.c_str(), 0);
+			return fd;
+		}
+		if (errno != EEXIST) {
+			break;
+		}
+	}
+	dprintf(D_ERROR, "Cannot create a file for the errors of condor_volume_plugin: %s\n", strerror(errno));
+	return -1;
+}
+
 // Starts condor_volume_plugin cmd as root, with args and the timeout for
-// its call.
+// its call.  Its stderr goes to a file in dir_fd.
 static bool
-start_helper(MyPopenTimer &pgm, const std::string &helper, const char *cmd,
+start_helper(HelperRun &run, int dir_fd, const std::string &helper, const char *cmd,
 	const std::vector<std::string> &args, int timeout)
 {
 	ArgList al;
@@ -101,7 +137,23 @@ start_helper(MyPopenTimer &pgm, const std::string &helper, const char *cmd,
 	}
 	al.AppendArg("--timeout=" + std::to_string(timeout));
 	TemporaryPrivSentry sentry(PRIV_ROOT);
-	int rc = pgm.start_program(al, MyPopenTimer::WITH_STDERR, nullptr, MyPopenTimer::DROP_PRIVS);
+	run.err_fd = open_stderr_file(dir_fd);
+	int saved_stderr = -1;
+	if (run.err_fd >= 0) {
+		saved_stderr = fcntl(2, F_DUPFD_CLOEXEC, 3);
+		if (saved_stderr < 0 || dup2(run.err_fd, 2) < 0) {
+			dprintf(D_ERROR, "Cannot redirect the errors of condor_volume_plugin: %s\n", strerror(errno));
+			if (saved_stderr >= 0) {
+				close(saved_stderr);
+				saved_stderr = -1;
+			}
+		}
+	}
+	int rc = run.pgm.start_program(al, MyPopenTimer::WITHOUT_STDERR, nullptr, MyPopenTimer::DROP_PRIVS);
+	if (saved_stderr >= 0) {
+		dup2(saved_stderr, 2);
+		close(saved_stderr);
+	}
 	if (rc != 0) {
 		dprintf(D_ERROR, "Cannot run %s: %s\n", helper.c_str(), strerror(rc));
 		return false;
@@ -109,50 +161,64 @@ start_helper(MyPopenTimer &pgm, const std::string &helper, const char *cmd,
 	return true;
 }
 
-// Waits for the condor_volume_plugin that pgm started with timeout, and
+// Logs each line that the helper run wrote to stderr.
+static void
+log_helper_stderr(HelperRun &run, int level, const char *what, const std::string &name)
+{
+	if (run.err_fd < 0 || lseek(run.err_fd, 0, SEEK_SET) != 0) {
+		return;
+	}
+	std::string text;
+	char buf[4096];
+	ssize_t n;
+	while (text.size() < 65536 && (n = read(run.err_fd, buf, sizeof(buf))) > 0) {
+		text.append(buf, (size_t)n);
+	}
+	for (const auto &line: StringTokenIterator(text, "\n")) {
+		dprintf(level, "%s volume %s: %s\n", what, name.c_str(), line.c_str());
+	}
+}
+
+// Waits for the condor_volume_plugin that run started with timeout, and
 // kills it if it takes much longer.  Returns its exit status, or -1,
-// and sets output to what it printed.  Logs its errors, which may name
-// the plugin's files.
+// and sets output to what it printed on stdout.  Logs what it printed on
+// stderr, which may name the plugin's files.
 static int
-finish_helper(MyPopenTimer &pgm, const char *what, const std::string &name, int timeout,
+finish_helper(HelperRun &run, const char *what, const std::string &name, int timeout,
 	std::string &output)
 {
 	int status = 0;
-	bool exited = pgm.wait_for_exit(timeout + HELPER_MARGIN, &status);
+	bool exited = run.pgm.wait_for_exit(timeout + HELPER_MARGIN, &status);
 	if ( ! exited) {
 		TemporaryPrivSentry sentry(PRIV_ROOT);
-		pgm.close_program(1);
+		run.pgm.close_program(1);
 	}
-	const char *out = pgm.output().data();
+	const char *out = run.pgm.output().data();
 	output = out ? out : "";
+	int rc = exited && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+	log_helper_stderr(run, rc == htcondor::VOLUME_PLUGIN_OK ? D_ALWAYS : D_ERROR, what, name);
 	if ( ! exited) {
 		dprintf(D_ERROR, "%s volume %s: condor_volume_plugin took too long; killed it\n",
 			what, name.c_str());
-		return -1;
-	}
-	if ( ! WIFEXITED(status)) {
+	} else if ( ! WIFEXITED(status)) {
 		dprintf(D_ERROR, "%s volume %s: condor_volume_plugin died (status %d)\n",
 			what, name.c_str(), status);
-		return -1;
-	}
-	int rc = WEXITSTATUS(status);
-	if (rc != htcondor::VOLUME_PLUGIN_OK) {
-		trim(output);
-		dprintf(D_ERROR, "%s volume %s: %s (status %d)\n", what, name.c_str(), output.c_str(), rc);
+	} else if (rc != htcondor::VOLUME_PLUGIN_OK) {
+		dprintf(D_ERROR, "%s volume %s: condor_volume_plugin failed (status %d)\n", what, name.c_str(), rc);
 	}
 	return rc;
 }
 
 // Runs condor_volume_plugin cmd and waits for it.
 static int
-run_helper(const std::string &helper, const char *cmd, const char *what, const std::string &name,
+run_helper(int dir_fd, const std::string &helper, const char *cmd, const char *what, const std::string &name,
 	const std::vector<std::string> &args, int timeout, std::string &output)
 {
-	MyPopenTimer pgm;
-	if ( ! start_helper(pgm, helper, cmd, args, timeout)) {
+	HelperRun run;
+	if ( ! start_helper(run, dir_fd, helper, cmd, args, timeout)) {
 		return -1;
 	}
-	return finish_helper(pgm, what, name, timeout, output);
+	return finish_helper(run, what, name, timeout, output);
 }
 
 static std::vector<std::string>
@@ -196,7 +262,7 @@ PluginVolumes::writeRecord(std::string &err)
 {
 	std::vector<htcondor::PluginVolumeRecord> recs;
 	for (const auto &v: m_vols) {
-		recs.push_back({ "vm", v.driver, v.name, v.id, v.tag, (unsigned long)get_user_uid(), v.unmounted, {} });
+		recs.push_back({ "vm", v.driver, v.name, v.id, v.tag, (unsigned long)get_user_uid(), v.state, {} });
 	}
 	return htcondor::WritePluginVolumeRecord(m_dir_fd, recs, err);
 }
@@ -242,27 +308,30 @@ PluginVolumes::Acquire(const std::string &name, const std::string &tag,
 		args.push_back("--opt=" + k + "=" + v);
 	}
 	args.push_back("--opt=peer_uid=" + std::to_string((unsigned long)get_user_uid()));
+
+	// Recorded before it is created, and again before it is mounted, so
+	// that the startd can remove it if this starter goes away.  If the
+	// create fails, Release() removes what the plugin may have made.
+	m_vols.push_back(vol);
+	if ( ! writeRecord(err)) {
+		m_vols.pop_back();
+		return false;
+	}
+	Vol &v = m_vols.back();
 	dprintf(D_ALWAYS, "Creating volume %s with plugin %s (%s)\n", name.c_str(),
 		vol.driver.c_str(), vol.socket.c_str());
 	// The plugin's errors go only to this log: they may name its files.
 	std::string output;
-	if (run_helper(m_helper, "create", "Creating", name, args, CALL_TIMEOUT, output) != 0) {
+	if (run_helper(m_dir_fd, m_helper, "create", "Creating", name, args, CALL_TIMEOUT, output) != 0) {
 		err = "could not create the volume; see the starter log";
 		return false;
 	}
-
-	// Recorded before it is mounted, so that the startd can remove it if
-	// this starter goes away.
-	m_vols.push_back(vol);
-	Vol &v = m_vols.back();
+	v.state = htcondor::PluginVolumeState::Mounted;
 	if ( ! writeRecord(err)) {
-		run_helper(m_helper, "remove", "Removing", name, volume_args(v.socket, name, nullptr),
-			CALL_TIMEOUT, output);
-		m_vols.pop_back();
 		return false;
 	}
 	v.mounted = true;
-	if (run_helper(m_helper, "mount", "Mounting", name, volume_args(v.socket, name, &v.id),
+	if (run_helper(m_dir_fd, m_helper, "mount", "Mounting", name, volume_args(v.socket, name, &v.id),
 			MOUNT_TIMEOUT, output) != 0) {
 		err = "could not mount the volume; see the starter log";
 		return false;
@@ -325,7 +394,7 @@ PluginVolumes::Unmount(std::string &errors)
 	TemporaryPrivSentry sentry(PRIV_ROOT);
 	struct Call {
 		Vol *v{nullptr};
-		std::unique_ptr<MyPopenTimer> pgm;
+		std::unique_ptr<HelperRun> run;
 		bool started{false};
 	};
 	std::vector<Call> calls;
@@ -353,16 +422,20 @@ PluginVolumes::Unmount(std::string &errors)
 	// An Unmount may wait for the plugin to write out the job's data, so
 	// all of them run at once.
 	for (auto &c: calls) {
-		c.pgm = std::make_unique<MyPopenTimer>();
-		c.started = start_helper(*c.pgm, m_helper, "unmount",
+		c.run = std::make_unique<HelperRun>();
+		c.started = start_helper(*c.run, m_dir_fd, m_helper, "unmount",
 			volume_args(c.v->socket, c.v->name, &c.v->id), CALL_TIMEOUT);
 	}
 	for (auto &c: calls) {
 		std::string output;
-		int rc = c.started ? finish_helper(*c.pgm, "Unmounting", c.v->name, CALL_TIMEOUT, output) : -1;
+		int rc = c.started ? finish_helper(*c.run, "Unmounting", c.v->name, CALL_TIMEOUT, output) : -1;
 		if (rc == htcondor::VOLUME_PLUGIN_OK) {
 			dprintf(D_ALWAYS, "Unmounted volume %s\n", c.v->name.c_str());
-			c.v->unmounted = true;
+			c.v->state = htcondor::PluginVolumeState::Unmounted;
+			std::string err;
+			if ( ! writeRecord(err)) {
+				dprintf(D_ERROR, "Updating the record of volumes: %s\n", err.c_str());
+			}
 		} else {
 			add_error(*c.v, "the unmount failed; see the starter log");
 			c.v->left = true;
@@ -382,40 +455,40 @@ PluginVolumes::Release()
 	TemporaryPrivSentry sentry(PRIV_ROOT);
 	// A volume that could not be locked out or unmounted is not removed,
 	// and keeps its lock file; it stays in the record with the volumes
-	// that could not be removed, for the condor_startd to try again.
-	std::vector<Vol> left;
-	for (auto it = m_vols.rbegin(); it != m_vols.rend(); ++it) {
-		Vol &v = *it;
+	// that could not be removed, for the condor_startd to try again.  The
+	// record is rewritten as each volume goes.
+	for (size_t i = m_vols.size(); i-- > 0;) {
+		Vol &v = m_vols[i];
 		std::string output;
 		if (v.left) {
 			dprintf(D_ALWAYS, "Leaving volume %s\n", v.name.c_str());
-		} else if (run_helper(m_helper, "remove", "Removing", v.name, volume_args(v.socket, v.name, nullptr),
-				CALL_TIMEOUT, output) == htcondor::VOLUME_PLUGIN_OK) {
+		} else if (run_helper(m_dir_fd, m_helper, "remove", "Removing", v.name,
+				volume_args(v.socket, v.name, nullptr), CALL_TIMEOUT, output) == htcondor::VOLUME_PLUGIN_OK) {
 			dprintf(D_ALWAYS, "Removed volume %s\n", v.name.c_str());
 		} else {
 			v.left = true;
 		}
-		if (m_dir_fd >= 0 && ! v.left) {
-			unlinkat(m_dir_fd, (v.tag + "/" + v.tag).c_str(), AT_REMOVEDIR);
-			unlinkat(m_dir_fd, v.tag.c_str(), AT_REMOVEDIR);
-			if (v.lock_fd >= 0) {
-				unlinkat(m_dir_fd, htcondor::PluginVolumeLockName(v.tag).c_str(), 0);
-			}
-		}
-		if (v.lock_fd >= 0) {
-			close(v.lock_fd);
-			v.lock_fd = -1;
-		}
 		if (v.left) {
-			left.insert(left.begin(), v);
+			if (v.lock_fd >= 0) {
+				close(v.lock_fd);
+				v.lock_fd = -1;
+			}
+			continue;
 		}
-	}
-	m_vols = std::move(left);
-	if (m_dir_fd >= 0) {
+		Vol gone = std::move(v);
+		m_vols.erase(m_vols.begin() + (ptrdiff_t)i);
 		std::string err;
 		if ( ! writeRecord(err)) {
 			dprintf(D_ERROR, "Updating the record of volumes: %s\n", err.c_str());
 		}
+		unlinkat(m_dir_fd, (gone.tag + "/" + gone.tag).c_str(), AT_REMOVEDIR);
+		unlinkat(m_dir_fd, gone.tag.c_str(), AT_REMOVEDIR);
+		if (gone.lock_fd >= 0) {
+			unlinkat(m_dir_fd, htcondor::PluginVolumeLockName(gone.tag).c_str(), 0);
+			close(gone.lock_fd);
+		}
+	}
+	if (m_dir_fd >= 0) {
 		close(m_dir_fd);
 		m_dir_fd = -1;
 		if (m_vols.empty()) {
