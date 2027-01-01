@@ -4479,9 +4479,9 @@ fails to remove, leaves its slot broken, with :ad-attr:`SlotBrokenReason`
 volume for up to a day, and restores the slot once it is gone. After
 that, the slot stays broken until the administrator removes the volume
 with the plugin and restarts the *condor_startd*, which also tries again
-when it starts. With :macro:`STARTD_ENFORCE_DISK_LIMITS` or
-:macro:`ENCRYPT_EXECUTE_DIRECTORY`, the *condor_startd* does not try
-again: the administrator removes the volume with the plugin.
+when it starts. With :macro:`ENCRYPT_EXECUTE_DIRECTORY`, the
+*condor_startd* does not try again: the administrator removes the
+volume with the plugin.
 
 The *condor_startd* advertises ``HasVMVolume<NAME>`` for a volume from a
 plugin only while it finds the plugin and *condor_volume_plugin*.

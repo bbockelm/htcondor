@@ -165,6 +165,10 @@ bool PluginCreateLeftNoVolume(int status);
 
 #endif // !WIN32
 
+// What the condor_startd renames a slot directory that records volumes
+// from plugins to while it removes them: <name>.cleanup-<n>.
+inline constexpr const char *SLOT_DIR_ASIDE = ".cleanup-";
+
 // Removes everything in slot_dir except htcondor/plugin-volumes, which
 // holds the record of volumes that are left, if slot_dir and every
 // directory above it can be changed only by root and trusted_uid (or

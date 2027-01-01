@@ -312,8 +312,8 @@ Starter::ExceptHandler(const char* errmsg)
 	RemoteShutdownFast(0);
 	int code = FinalCleanup(STARTER_EXIT_EXCEPTION);
 	// A volume from a plugin that is left breaks the slot, even after an
-	// exception.
-	if (code == STARTER_EXIT_PLUGIN_VOLUME_LEFT) {
+	// exception, unless ABORT_ON_EXCEPTION asks for a core file.
+	if (code == STARTER_EXIT_PLUGIN_VOLUME_LEFT && ! param_boolean("ABORT_ON_EXCEPTION", false)) {
 		_EXCEPT_Cleanup = NULL;
 		DC_Exit(code);
 	}
@@ -4273,10 +4273,6 @@ Starter::removeTempExecuteDir([[maybe_unused]] int& exit_code, const char * move
 
 #ifdef LINUX
 	if (m_lv_handle) {
-		if (plugin_volumes_left) {
-			dprintf(D_ALWAYS, "The record of the volumes from plugins that are left goes with "
-				"the logical volume\n");
-		}
 		CondorError err;
 		if ( ! m_lv_handle->CleanupLV(err)) {
 			dprintf(D_ERROR, "Failed to cleanup LV: %s\n", err.getFullText().c_str());

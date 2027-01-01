@@ -825,13 +825,18 @@ void CleanupReminderTimerCallback()
 // register a timer to process the cleanup reminders, if the timer is not already registered
 void register_cleanup_reminder_timer()
 {
-	// a timer interval of 0 or negative will disable cleanup reminders
-	if (cleanup_reminder_timer_interval <= 0)
-		return;
+	// a timer interval of 0 or negative will disable cleanup reminders,
+	// except those to remove volumes from plugins, which use the default
+	int interval = cleanup_reminder_timer_interval;
+	if (interval <= 0) {
+		if (cleanup_reminders.empty())
+			return;
+		interval = 62;
+	}
 	if (cleanup_reminder_timer_id < 0) {
 		dprintf( D_ALWAYS, "Starting timer for cleanup reminders.\n" );
-		int id = daemonCore->Register_Timer(cleanup_reminder_timer_interval,
-								cleanup_reminder_timer_interval,
+		int id = daemonCore->Register_Timer(interval,
+								interval,
 								[](int /* timerID */) -> void { CleanupReminderTimerCallback(); },
 								"CleanupReminderTimerCallback");
 		ASSERT(id >= 0);

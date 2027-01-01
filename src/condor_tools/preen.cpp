@@ -54,6 +54,7 @@
 #include "stl_string_utils.h"
 #include "checkpoint_cleanup_utils.h"
 #include "format_time.h"
+#include "volume_plugin.h"
 
 #include <array>
 #include <memory>
@@ -108,6 +109,7 @@ bool is_valid_shared_exe( const char *name );
 bool is_ckpt_file_or_submit_digest(const char *name, JOB_ID_KEY & jid);
 bool is_ccb_file( const char *name );
 bool is_gangliad_file( const char *name );
+bool is_plugin_volume_dir( const char *name );
 bool touched_recently(char const *fname,time_t delta);
 bool linked_recently(char const *fname,time_t delta);
 #ifdef HAVE_HTTP_PUBLIC_FILES
@@ -868,6 +870,19 @@ is_gangliad_file( const char *name )
 
 
 /*
+  Check whether the given execute directory entry is a slot directory that
+  the startd set aside to remove the volumes from plugins it records
+*/
+bool
+is_plugin_volume_dir( const char *name )
+{
+	if( strstr(name, htcondor::SLOT_DIR_ASIDE) ) {
+		return true;
+	}
+	return false;
+}
+
+/*
   Scan the execute directory looking for bogus files.
 */
 void
@@ -908,6 +923,8 @@ check_execute_dir()
 		while( (f = dir.Next()) ) {
 			if( busy ) {
 				good_file( Execute.c_str(), f );	// let anything go here
+			} else if( is_plugin_volume_dir(f) ) {
+				good_file( Execute.c_str(), f );	// the startd removes it
 			} else {
 				if( dir.GetCreateTime() < now ) {
 					bad_file( Execute.c_str(), f, dir ); // junk it

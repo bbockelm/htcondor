@@ -37,10 +37,6 @@
 static const int PLUGIN_VOLUME_CLEANUP_TIMEOUT = 20;
 static const int PLUGIN_VOLUME_HELPER_TIMEOUT = 600;
 
-// What a slot directory with such volumes is renamed to while they are
-// removed: <name>.cleanup-<n>.
-static const char * const SLOT_DIR_ASIDE = ".cleanup-";
-
 struct PluginVolumeHelper {
 	std::string slot_dir;
 	std::string name;
@@ -139,7 +135,7 @@ reap_plugin_volume_helper(int pid, int status)
 static std::string
 set_slot_dir_aside(const std::string &exec_path, const std::string &name)
 {
-	if (name.find(SLOT_DIR_ASIDE) != std::string::npos) {
+	if (name.find(htcondor::SLOT_DIR_ASIDE) != std::string::npos) {
 		return name;
 	}
 	std::string from, to;
@@ -147,7 +143,7 @@ set_slot_dir_aside(const std::string &exec_path, const std::string &name)
 	TemporaryPrivSentry sentry(PRIV_ROOT);
 	for (int n = 1; n <= 1000; ++n) {
 		std::string aside;
-		formatstr(aside, "%s%s%d", name.c_str(), SLOT_DIR_ASIDE, n);
+		formatstr(aside, "%s%s%d", name.c_str(), htcondor::SLOT_DIR_ASIDE, n);
 		dircat(exec_path.c_str(), aside.c_str(), to);
 		struct stat st;
 		if (lstat(to.c_str(), &st) == 0) {
@@ -261,7 +257,8 @@ retry_cleanup_plugin_volumes([[maybe_unused]] const std::string &slot_dir,
 		return false;
 	}
 	if ( ! htcondor::HasPluginVolumeRecord(slot_dir, get_condor_uid(), get_condor_gid())) {
-		dprintf(D_ALWAYS, "No volumes from plugins are left below %s\n", slot_dir.c_str());
+		dprintf(D_ERROR, "The record of the volumes from plugins below %s is gone; "
+			"any volumes it listed are abandoned\n", slot_dir.c_str());
 		PluginVolumeCleanups.erase(slot_dir);
 		remove_slot_dir(slot_dir, false);
 		gone = true;
@@ -749,8 +746,9 @@ extern void register_cleanup_reminder_timer();
 extern int cleanup_reminder_timer_interval;
 
 void add_cleanup_reminder(const std::string& item, CleanupReminder::category cat, int opts) {
-	// a timer interval of 0 or negative will disable cleanup reminders
-	if (cleanup_reminder_timer_interval <= 0) { return; }
+	// a timer interval of 0 or negative will disable cleanup reminders,
+	// except those to remove volumes from plugins
+	if (cleanup_reminder_timer_interval <= 0 && cat != CleanupReminder::category::plugin_volume) { return; }
 
 	CleanupReminder rd(item, cat, opts);
 	if ( ! cleanup_reminders.contains(rd)) {

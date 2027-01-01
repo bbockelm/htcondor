@@ -311,7 +311,8 @@ PluginVolumes::Acquire(const std::string &name, const std::string &tag,
 
 	// Recorded before it is created, and again before it is mounted, so
 	// that the startd can remove it if this starter goes away.  If the
-	// create fails, Release() removes what the plugin may have made.
+	// create gets no answer, Release() removes what the plugin may have
+	// made.
 	m_vols.push_back(vol);
 	if ( ! writeRecord(err)) {
 		m_vols.pop_back();
@@ -322,8 +323,18 @@ PluginVolumes::Acquire(const std::string &name, const std::string &tag,
 		vol.driver.c_str(), vol.socket.c_str());
 	// The plugin's errors go only to this log: they may name its files.
 	std::string output;
-	if (run_helper(m_dir_fd, m_helper, "create", "Creating", name, args, CALL_TIMEOUT, output) != 0) {
+	int rc = run_helper(m_dir_fd, m_helper, "create", "Creating", name, args, CALL_TIMEOUT, output);
+	if (rc != 0) {
 		err = "could not create the volume; see the starter log";
+		if (htcondor::PluginCreateLeftNoVolume(rc)) {
+			Vol gone = std::move(v);
+			m_vols.pop_back();
+			std::string record_err;
+			if ( ! writeRecord(record_err)) {
+				dprintf(D_ERROR, "%s\n", record_err.c_str());
+				m_vols.push_back(std::move(gone));
+			}
+		}
 		return false;
 	}
 	v.state = htcondor::PluginVolumeState::Mounted;
