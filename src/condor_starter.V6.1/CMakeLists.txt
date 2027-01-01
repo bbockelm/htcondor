@@ -56,6 +56,7 @@ user_proc.cpp
 vanilla_proc.cpp
 vm_gahp_request.cpp
 vm_gahp_server.cpp
+vm_plugin_volumes.cpp
 vm_proc.cpp
 )
 

@@ -4403,6 +4403,68 @@ Further reading:
   <https://github.com/virtio-win/kvm-guest-drivers-windows/wiki/Virtiofs:-Shared-file-system>`__
   and `WinFsp <https://winfsp.dev/>`__, for Windows guests
 
+Volumes from Docker Volume Plugins
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+:index:`volume plugin<single: volume plugin; vm universe>`
+
+A volume can also come from a Docker volume plugin, for example one that
+mounts a network file system for each job. Docker itself need not be
+installed. The plugin must be installed where Docker would find it, and
+must listen on a Unix socket.
+
+Set :macro:`VM_VOLUME_DIR_xxx_TYPE` to ``volume``. The source in
+:macro:`VM_VOLUME_DIR_xxx` is then the name of the volume, and
+:macro:`VM_VOLUME_DIR_xxx_MOUNT_OPTS` names the plugin and its options:
+
+.. code-block:: condor-config
+
+    VM_VOLUMES = $(VM_VOLUMES) PROJECT
+    VM_MOUNT_VOLUMES = $(VM_MOUNT_VOLUMES) PROJECT
+    VM_VOLUME_DIR_PROJECT = strcat("project_", splitSlotName(MY.Name)[0], "_", TARGET.ClusterId, "_", TARGET.ProcId, "_", time(), ":project")
+    VM_VOLUME_DIR_PROJECT_TYPE = volume
+    VM_VOLUME_DIR_PROJECT_MOUNT_OPTS = "volume-driver=example,volume-opt=share=project"
+
+- Give each attempt of a job a volume name of its own, as ``time()``
+  does above.
+- :macro:`VM_VOLUME_DIR_xxx_MOUNT_OPTS` accepts ``volume-driver``,
+  ``volume-opt``, ``volume-nocopy`` and ``readonly``. Any other option
+  puts the job on hold.
+- Build the options only from attributes that users cannot set.
+- HTCondor passes the plugin the job's uid as the option ``peer_uid``.
+  Do not set it yourself.
+- If the plugin comes with its own virtiofsd, set :macro:`VM_VIRTIOFSD`
+  to it. It then serves the job's other volumes as well.
+
+The Execution Point needs :macro:`STARTER_NESTED_SCRATCH` set to ``True``
+(the default), and an :macro:`EXECUTE` directory that only root and the
+HTCondor user can write. Only root may be able to change the directory
+above the plugin's mount point, or any directory above that.
+
+In the guest, the volume's files are in a directory named after the tag,
+one level below where the guest mounts it (see
+:ref:`users-manual/env-of-job:virtual machine jobs`).
+
+If the plugin cannot create or mount the volume, the job goes on hold;
+the plugin's error is in the *condor_starter* log. If the plugin reports
+a failure when the volume is unmounted after the virtual machine stops,
+for example lost writes, the attempt fails: no output is transferred and
+the job runs again. To put such a job on hold after repeated failures,
+the Access Point can use a policy such as
+
+.. code-block:: condor-config
+
+    SYSTEM_PERIODIC_HOLD_StarterErrors = JobStatus == 1 && NumVacatesByReason.StarterError > 5
+    SYSTEM_PERIODIC_HOLD_NAMES = $(SYSTEM_PERIODIC_HOLD_NAMES) StarterErrors
+
+HTCondor removes each volume when the job's attempt ends, including when
+the *condor_starter* fails. The *condor_startd* advertises
+``HasVMVolume<NAME>`` for a volume from a plugin only while it finds the
+plugin.
+
+Further reading: `Docker volume plugins
+<https://docs.docker.com/engine/extend/plugins_volume/>`__.
+
 When a vm Universe Job Fails to Start
 """""""""""""""""""""""""""""""""""""
 

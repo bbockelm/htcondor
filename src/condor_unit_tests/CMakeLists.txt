@@ -40,6 +40,7 @@ FTEST_strupr.cpp
 FTEST_tokener.cpp
 FTEST_virtiofs_launcher_args.cpp
 FTEST_vm_gahp_classad_lines.cpp
+FTEST_volume_plugin.cpp
 FTEST_wasted_memory.cpp
 FTEST_your_string.cpp
 )

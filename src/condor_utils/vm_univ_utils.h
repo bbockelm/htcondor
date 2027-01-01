@@ -58,6 +58,7 @@ void vm_gahp_classad_lines(const ClassAd &job_ad, const ClassAd &starter_attrs,
 //
 //   --uid=U --gid=G --base=DIR --virtiofsd=PATH
 //   [--trusted-uid=C --trusted-gid=D] [--guest-uid=N [--guest-gid=M]]
+//   [--plugin-mountpoint=PATH --plugin-dir=NAME]
 //   -- <virtiofsd arguments from libvirt>
 struct VirtiofsLauncherArgs {
 	unsigned long uid = 0;
@@ -70,6 +71,9 @@ struct VirtiofsLauncherArgs {
 	bool have_guest = false;
 	unsigned long guest_uid = 0;
 	unsigned long guest_gid = 0;
+	// A volume plugin's mountpoint, to bind-mount on <shared dir>/<plugin_dir>.
+	std::string plugin_mountpoint;
+	std::string plugin_dir;
 	// The virtiofsd command line: virtiofsd itself, the arguments from
 	// libvirt, and the --translate-uid/--translate-gid arguments for
 	// guest_uid and guest_gid.  The entry at shared_dir_at is left empty
@@ -84,7 +88,9 @@ struct VirtiofsLauncherArgs {
 // Parses the launcher's arguments (argv[0] is the program).  Returns 0 on
 // success, 2 for a usage error, or 1 for arguments the launcher refuses
 // (uid or gid 0, the trusted ids equal to the job's, a virtiofsd sandbox
-// other than namespace, -o options, no --shared-dir), with err set.
+// other than namespace, -o options, no --shared-dir, a plugin mountpoint
+// without trusted ids, or a --plugin-dir that is not one plain path
+// component), with err set.
 int parse_virtiofs_launcher_args(int argc, const char *const argv[],
 	VirtiofsLauncherArgs &args, std::string &err);
 

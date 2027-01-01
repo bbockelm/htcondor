@@ -33,6 +33,8 @@
 #include "vmuniverse_mgr.h"
 #include "condor_vm_universe_types.h"
 #include "vm_univ_utils.h"
+#include "mount_volumes.h"
+#include "volume_plugin.h"
 #include "setenv.h"
 #include <algorithm>
 
@@ -338,6 +340,19 @@ VMUniverseMgr::publish( ClassAd* ad)
 		std::string vm_volumes;
 		param(vm_volumes, "VM_VOLUMES");
 		for( const auto& volume: StringTokenIterator(vm_volumes) ) {
+#if !defined(WIN32)
+			// A volume from a plugin, only while the plugin is there
+			std::string driver, sock, err;
+			bool found = true;
+			if( htcondor::VolumePluginDriverName("VM", volume, ad, driver) ) {
+				TemporaryPrivSentry sentry(PRIV_ROOT);
+				found = htcondor::FindVolumePlugin(driver, sock, err);
+			}
+			if( ! found ) {
+				dprintf(D_FULLDEBUG, "Not advertising VM volume %s: %s\n", volume.c_str(), err.c_str());
+				continue;
+			}
+#endif
 			ad->Assign("HasVMVolume" + volume, true);
 		}
 	}

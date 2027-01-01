@@ -34,6 +34,8 @@
 
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace htcondor {
 
@@ -114,6 +116,11 @@ struct ResolvedVolume {
 	std::string target;  // empty if the value gave none
 	std::string options; // the raw option list
 	std::string base;    // the _BASE, or source itself if there is none
+	// With <prefix>_VOLUME_DIR_<name>_TYPE = volume, source is the name of
+	// a volume that a Docker volume plugin provides, base is empty, and
+	// mount_opts is the evaluated _MOUNT_OPTS.
+	bool plugin{false};
+	std::string mount_opts;
 };
 
 enum class VolumeResolution {
@@ -129,10 +136,43 @@ enum class VolumeResolution {
 //     and the _BASE itself must not;
 //  3. the evaluated source and base must pass CheckVolumePath();
 //  4. the source must be the base or lie below it.
-// It does not open the source; see OpenVolumeDirBelow().
+// It does not open the source; see OpenVolumeDirBelow().  With _TYPE
+// volume, steps 2 to 4 are replaced by: there is no _BASE, and the source
+// is a valid plugin volume name (ValidPluginVolumeName()).  A _TYPE other
+// than bind or volume is refused.
 VolumeResolution ResolveVolume(const std::string &prefix,
 	const std::string &name, ClassAd *slot_ad, ClassAd *job_ad,
 	ResolvedVolume &vol, std::string &err);
+
+// A volume name a Docker volume plugin accepts: 1 to 255 bytes of
+// letters, digits, '_', '.' and '-', starting with a letter or digit.
+bool ValidPluginVolumeName(std::string_view name);
+
+// The parts of a Docker --mount option list (the _MOUNT_OPTS of a volume
+// with _TYPE volume) that apply to a volume plugin outside Docker.
+struct VolumePluginOptions {
+	std::string driver;     // volume-driver=
+	// volume-opt=key=value, in order; each key at most once.
+	std::vector<std::pair<std::string, std::string>> opts;
+	bool readonly{false};   // readonly, ro, readonly=true
+};
+
+// Parses a comma-separated option list, as Docker's --mount does (a field
+// may be in double quotes, with "" for a quote).  Accepts volume-driver,
+// volume-opt, volume-nocopy (which has no effect) and readonly or ro;
+// refuses any other option (such as volume-subpath or volume-label), a
+// second volume-driver, a repeated volume-opt key, and a list without
+// volume-driver.  On failure, sets err.
+bool ParseVolumePluginOptions(std::string_view text, VolumePluginOptions &out,
+	std::string &err);
+
+// For a volume with <prefix>_VOLUME_DIR_<name>_TYPE = volume, the plugin
+// that its _MOUNT_OPTS names with volume-driver=, found without a job ad:
+// in _MOUNT_OPTS evaluated against the slot ad, or, if that needs the
+// job ad, in its text.  Returns false if the volume is not of _TYPE
+// volume or does not name exactly one plugin.
+bool VolumePluginDriverName(const std::string &prefix, const std::string &name,
+	ClassAd *slot_ad, std::string &driver);
 
 } // namespace htcondor
 

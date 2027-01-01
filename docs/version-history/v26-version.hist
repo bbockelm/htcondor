@@ -39,7 +39,9 @@
   user. The guest's memory is then backed by a shared ``memfd`` memory
   file. The new configuration variable :macro:`VM_ENABLE_VOLUMES` turns
   this off, and a job can set ``VMScratchExport = false`` to keep its
-  scratch directory from being shared.
+  scratch directory from being shared. With
+  :macro:`VM_VOLUME_DIR_xxx_TYPE` set to ``volume``, a volume comes from
+  a Docker volume plugin; Docker itself is not needed.
   :jira:`4180`
 
 - Set TCP socket option IP_BIND_ADDRESS_NO_PORT to allow for more shadows

@@ -44,7 +44,7 @@ bool VirtiofsAvailable(const std::string &vm_type, std::string &why);
 
 // For the directories the starter exports to a kvm guest over virtiofs
 // (VM_VOLUME_COUNT and VM_VOLUME_<i>_TAG, _SOURCE, _BASE and _READONLY
-// in job_ad), writes the wrapper scripts libvirt runs in place of
+// in job_ad, and _PLUGIN_MOUNTPOINT for a volume from a plugin), writes the wrapper scripts libvirt runs in place of
 // virtiofsd, each running the launcher as the job's user on one volume,
 // and appends to ad_lines the attributes that tell the XML helper script
 // about them:

@@ -394,6 +394,188 @@ OpenVolumeBaseTrusted(const std::string &base, uid_t trusted_uid,
 }
 #endif
 
+bool
+ValidPluginVolumeName(std::string_view name)
+{
+	if (name.empty() || name.size() > 255 || ! isalnum((unsigned char)name[0])) {
+		return false;
+	}
+	for (char c: name) {
+		if ( ! isalnum((unsigned char)c) && c != '_' && c != '.' && c != '-') {
+			return false;
+		}
+	}
+	return true;
+}
+
+// The rest of ResolveVolume() for a volume with _TYPE volume.
+static VolumeResolution
+ResolvePluginVolume(const std::string &param_name, const std::string &value,
+	ClassAd *slot_ad, ClassAd *job_ad, ResolvedVolume &vol, std::string &err)
+{
+	std::string ignored;
+	if (param(ignored, (param_name + "_BASE").c_str())) {
+		formatstr(err, "%s_BASE does not apply to a volume with _TYPE volume", param_name.c_str());
+		return VolumeResolution::Refused;
+	}
+	VolumeSpec spec = ParseVolumeSpec(value);
+	if ( ! ValidPluginVolumeName(spec.source)) {
+		formatstr(err, "'%s' is not a valid volume name", spec.source.c_str());
+		return VolumeResolution::Refused;
+	}
+	vol.source = spec.source;
+	vol.target = spec.target;
+	vol.options = spec.options;
+	vol.plugin = true;
+	EvalVolumeParam(param_name + "_MOUNT_OPTS", slot_ad, job_ad, vol.mount_opts);
+	return VolumeResolution::Mount;
+}
+
+// Splits text at commas, as a CSV record: a field that starts with '"'
+// runs to the matching '"', with "" standing for one '"'.
+static bool
+SplitMountOptions(std::string_view text, std::vector<std::string> &fields, std::string &err)
+{
+	fields.clear();
+	size_t at = 0;
+	while (true) {
+		std::string field;
+		if (at < text.size() && text[at] == '"') {
+			++at;
+			while (true) {
+				if (at >= text.size()) {
+					err = "unterminated '\"' in the option list";
+					return false;
+				}
+				if (text[at] == '"') {
+					if (at + 1 < text.size() && text[at + 1] == '"') {
+						field += '"';
+						at += 2;
+						continue;
+					}
+					++at;
+					break;
+				}
+				field += text[at++];
+			}
+			if (at < text.size() && text[at] != ',') {
+				err = "text after a quoted option";
+				return false;
+			}
+		} else {
+			size_t comma = text.find(',', at);
+			if (comma == std::string_view::npos) {
+				comma = text.size();
+			}
+			field = text.substr(at, comma - at);
+			if (field.find('"') != std::string::npos) {
+				err = "'\"' inside an unquoted option";
+				return false;
+			}
+			at = comma;
+		}
+		trim(field);
+		fields.push_back(field);
+		if (at >= text.size()) {
+			return true;
+		}
+		++at; // the comma
+	}
+}
+
+bool
+ParseVolumePluginOptions(std::string_view text, VolumePluginOptions &out, std::string &err)
+{
+	out = VolumePluginOptions();
+	std::vector<std::string> fields;
+	if ( ! SplitMountOptions(text, fields, err)) {
+		return false;
+	}
+	for (const auto &field: fields) {
+		if (field.empty()) {
+			continue;
+		}
+		size_t eq = field.find('=');
+		std::string key = field.substr(0, eq);
+		std::string val = eq == std::string::npos ? "" : field.substr(eq + 1);
+		bool has_val = eq != std::string::npos;
+		if (key == "volume-driver") {
+			if ( ! out.driver.empty()) {
+				err = "volume-driver is given twice";
+				return false;
+			}
+			if (val.empty()) {
+				err = "volume-driver has no value";
+				return false;
+			}
+			out.driver = val;
+		} else if (key == "volume-opt") {
+			size_t eq2 = val.find('=');
+			if (eq2 == 0 || eq2 == std::string::npos) {
+				formatstr(err, "'%s' is not volume-opt=key=value", field.c_str());
+				return false;
+			}
+			std::string opt_key = val.substr(0, eq2);
+			for (const auto &[k, v]: out.opts) {
+				if (k == opt_key) {
+					formatstr(err, "volume-opt %s is given twice", opt_key.c_str());
+					return false;
+				}
+			}
+			out.opts.emplace_back(opt_key, val.substr(eq2 + 1));
+		} else if (key == "volume-nocopy") {
+			// Nothing to copy into a guest's volume.
+			if (has_val && val != "true" && val != "false" && val != "1" && val != "0") {
+				formatstr(err, "volume-nocopy=%s is not true or false", val.c_str());
+				return false;
+			}
+		} else if (key == "readonly" || key == "ro") {
+			if ( ! has_val || val == "true" || val == "1") {
+				out.readonly = true;
+			} else if (val != "false" && val != "0") {
+				formatstr(err, "%s is not true or false", field.c_str());
+				return false;
+			}
+		} else {
+			formatstr(err, "option '%s' does not apply here", key.c_str());
+			return false;
+		}
+	}
+	if (out.driver.empty()) {
+		err = "volume-driver is missing";
+		return false;
+	}
+	return true;
+}
+
+bool
+VolumePluginDriverName(const std::string &prefix, const std::string &name,
+	ClassAd *slot_ad, std::string &driver)
+{
+	std::string param_name = prefix + "_VOLUME_DIR_" + name;
+	std::string type, opts;
+	if ( ! EvalVolumeParam(param_name + "_TYPE", slot_ad, nullptr, type) ||
+		strcasecmp(type.c_str(), "volume") != 0 ||
+		! EvalVolumeParam(param_name + "_MOUNT_OPTS", slot_ad, nullptr, opts)) {
+		return false;
+	}
+	driver.clear();
+	const std::string key = "volume-driver=";
+	for (size_t at = opts.find(key); at != std::string::npos; at = opts.find(key, at + 1)) {
+		size_t start = at + key.size(), end = start;
+		while (end < opts.size() && (isalnum((unsigned char)opts[end]) ||
+				opts[end] == '_' || opts[end] == '.' || opts[end] == '-')) {
+			++end;
+		}
+		std::string found = opts.substr(start, end - start);
+		if (found.empty() || ( ! driver.empty() && found != driver)) {
+			return false;
+		}
+		driver = found;
+	}
+	return ! driver.empty();
+}
+
 VolumeResolution
 ResolveVolume(const std::string &prefix, const std::string &name,
 	ClassAd *slot_ad, ClassAd *job_ad, ResolvedVolume &vol, std::string &err)
@@ -410,6 +592,16 @@ ResolveVolume(const std::string &prefix, const std::string &name,
 	}
 	if ( ! EvalVolumeMountIf(param_name, slot_ad, job_ad)) {
 		return VolumeResolution::Skip;
+	}
+
+	std::string type;
+	if (EvalVolumeParam(param_name + "_TYPE", slot_ad, job_ad, type) &&
+		strcasecmp(type.c_str(), "bind") != 0) {
+		if (strcasecmp(type.c_str(), "volume") != 0) {
+			formatstr(err, "%s_TYPE is '%s', not bind or volume", param_name.c_str(), type.c_str());
+			return VolumeResolution::Refused;
+		}
+		return ResolvePluginVolume(param_name, value, slot_ad, job_ad, vol, err);
 	}
 
 	ClassAd empty_ad;
