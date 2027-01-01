@@ -404,23 +404,35 @@ WritePluginVolumeRecord(int dir_fd, const std::vector<PluginVolumeRecord> &vols,
 			formatstr(err, "cannot remove %s: %s", leaf, strerror(errno));
 			return false;
 		}
+		fsync(dir_fd);
 		return true;
 	}
 	std::string text = FormatPluginVolumeRecord(vols);
-	std::string tmp = std::string(leaf) + ".new";
-	unlinkat(dir_fd, tmp.c_str(), 0);
-	int fd = openat(dir_fd, tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	static unsigned long serial = 0;
+	std::string tmp;
+	int fd = -1;
+	for (int tries = 0; fd < 0 && tries < 100; ++tries) {
+		formatstr(tmp, "%s.new.%d.%lu", leaf, (int)getpid(), serial++);
+		fd = openat(dir_fd, tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+		if (fd < 0 && errno != EEXIST) {
+			break;
+		}
+	}
 	if (fd < 0) {
 		formatstr(err, "cannot create %s: %s", tmp.c_str(), strerror(errno));
 		return false;
 	}
-	bool ok = full_write(fd, text.data(), text.size()) == (ssize_t)text.size();
+	bool ok = full_write(fd, text.data(), text.size()) == (ssize_t)text.size() && fsync(fd) == 0;
 	if (close(fd) != 0) {
 		ok = false;
 	}
 	if ( ! ok || renameat(dir_fd, tmp.c_str(), dir_fd, leaf) != 0) {
 		formatstr(err, "cannot write %s: %s", leaf, strerror(errno));
 		unlinkat(dir_fd, tmp.c_str(), 0);
+		return false;
+	}
+	if (fsync(dir_fd) != 0) {
+		formatstr(err, "cannot sync the directory of %s: %s", leaf, strerror(errno));
 		return false;
 	}
 	return true;
@@ -542,26 +554,179 @@ FindVolumePluginHelper(std::string &path)
 
 #endif // !WIN32
 
-// Removes every entry of dir except keep.
+#if !defined(WIN32)
+// Removes name in parent_fd (the directory parent_path) and, if it is a
+// directory, everything in it, without following symbolic links and
+// staying on file system dev.  On failure, sets err.
 static bool
-remove_all_but(const std::string &dir, const char *keep)
+remove_tree_at(int parent_fd, const std::string &parent_path, const std::string &name, dev_t dev,
+	int depth, std::string &err)
 {
-	Directory d(dir.c_str(), PRIV_ROOT);
+	std::string path = parent_path + "/" + name;
+	struct stat st;
+	if (fstatat(parent_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+		if (errno == ENOENT) {
+			return true;
+		}
+		formatstr(err, "cannot remove %s: %s", path.c_str(), strerror(errno));
+		return false;
+	}
+	if (st.st_dev != dev) {
+		formatstr(err, "not removing %s: it is on another file system", path.c_str());
+		return false;
+	}
+	if ( ! S_ISDIR(st.st_mode)) {
+		if (unlinkat(parent_fd, name.c_str(), 0) != 0 && errno != ENOENT) {
+			formatstr(err, "cannot remove %s: %s", path.c_str(), strerror(errno));
+			return false;
+		}
+		return true;
+	}
+	if (depth >= 256) {
+		formatstr(err, "not removing %s: it is too deep", path.c_str());
+		return false;
+	}
+	int fd = openat(parent_fd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	struct stat fst;
+	if (fd >= 0 && (fstat(fd, &fst) != 0 || fst.st_dev != st.st_dev || fst.st_ino != st.st_ino)) {
+		close(fd);
+		formatstr(err, "not removing %s: it changed while it was removed", path.c_str());
+		return false;
+	}
+	DIR *dir = fd >= 0 ? fdopendir(fd) : nullptr;
+	if ( ! dir) {
+		formatstr(err, "cannot remove %s: %s", path.c_str(), strerror(errno));
+		if (fd >= 0) {
+			close(fd);
+		}
+		return false;
+	}
+	std::vector<std::string> names;
+	struct dirent *ent;
+	while ((ent = readdir(dir)) != nullptr) {
+		if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0) {
+			names.emplace_back(ent->d_name);
+		}
+	}
 	bool ok = true;
-	const char *name;
-	while ((name = d.Next())) {
-		if (strcmp(name, keep) != 0 && ! d.Remove_Current_File()) {
+	for (const auto &entry: names) {
+		if ( ! remove_tree_at(dirfd(dir), path, entry, dev, depth + 1, err)) {
+			ok = false;
+			break;
+		}
+	}
+	closedir(dir);
+	if (ok && unlinkat(parent_fd, name.c_str(), AT_REMOVEDIR) != 0 && errno != ENOENT) {
+		formatstr(err, "cannot remove %s: %s", path.c_str(), strerror(errno));
+		ok = false;
+	}
+	return ok;
+}
+
+// Removes every entry of directory dir_fd (dir_path) except keep, if
+// keep is a directory; dev is dir_fd's file system.  Logs what it could
+// not remove.
+static bool
+remove_all_but(int dir_fd, const std::string &dir_path, const char *keep, dev_t dev)
+{
+	int fd = dup(dir_fd);
+	DIR *dir = fd >= 0 ? fdopendir(fd) : nullptr;
+	if ( ! dir) {
+		dprintf(D_ALWAYS, "Cannot read %s: %s\n", dir_path.c_str(), strerror(errno));
+		if (fd >= 0) {
+			close(fd);
+		}
+		return false;
+	}
+	std::vector<std::string> names;
+	struct dirent *ent;
+	while ((ent = readdir(dir)) != nullptr) {
+		if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0) {
+			names.emplace_back(ent->d_name);
+		}
+	}
+	closedir(dir);
+	bool ok = true;
+	for (const auto &name: names) {
+		struct stat st;
+		if (name == keep && fstatat(dir_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+			S_ISDIR(st.st_mode)) {
+			continue;
+		}
+		std::string err;
+		if ( ! remove_tree_at(dir_fd, dir_path, name, dev, 0, err)) {
+			dprintf(D_ALWAYS, "%s\n", err.c_str());
 			ok = false;
 		}
 	}
 	return ok;
 }
+#endif
 
 bool
-RemoveSlotDirExceptPluginVolumes(const std::string &slot_dir)
+RemoveSlotDirExceptPluginVolumes([[maybe_unused]] const std::string &slot_dir,
+	[[maybe_unused]] uid_t trusted_uid, [[maybe_unused]] gid_t trusted_gid)
 {
-	bool ok = remove_all_but(slot_dir, RECORD_TOP);
-	return remove_all_but(slot_dir + "/" + RECORD_TOP, RECORD_DIR) && ok;
+#if defined(WIN32)
+	return false;
+#else
+	std::string slot_path = slot_dir;
+	while (slot_path.size() > 1 && slot_path.back() == '/') {
+		slot_path.pop_back();
+	}
+	std::string err;
+	int slot_fd = OpenVolumeBaseTrusted(slot_path, trusted_uid, trusted_gid, err);
+	struct stat st;
+	if (slot_fd < 0 || fstat(slot_fd, &st) != 0) {
+		dprintf(D_ALWAYS, "Cannot remove %s: %s\n", slot_path.c_str(),
+			slot_fd < 0 ? err.c_str() : strerror(errno));
+		if (slot_fd >= 0) {
+			close(slot_fd);
+		}
+		return false;
+	}
+	bool ok = remove_all_but(slot_fd, slot_path, RECORD_TOP, st.st_dev);
+	std::string top_path = slot_path + "/" + RECORD_TOP;
+	int top_fd = openat(slot_fd, RECORD_TOP, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (top_fd >= 0) {
+		struct stat tst;
+		if (fstat(top_fd, &tst) != 0 || tst.st_dev != st.st_dev) {
+			dprintf(D_ALWAYS, "Not removing what is in %s: it is on another file system\n", top_path.c_str());
+			ok = false;
+		} else {
+			ok = remove_all_but(top_fd, top_path, RECORD_DIR, st.st_dev) && ok;
+		}
+		close(top_fd);
+	} else if (errno != ENOENT) {
+		dprintf(D_ALWAYS, "Cannot open %s: %s\n", top_path.c_str(), strerror(errno));
+		ok = false;
+	}
+	close(slot_fd);
+	return ok;
+#endif
+}
+
+static const char *
+PluginVolumeStateName(PluginVolumeState state)
+{
+	switch (state) {
+	case PluginVolumeState::Creating: return "creating";
+	case PluginVolumeState::Unmounted: return "unmounted";
+	case PluginVolumeState::Mounted: break;
+	}
+	return "mounted";
+}
+
+static bool
+ParsePluginVolumeState(const std::string &name, PluginVolumeState &state)
+{
+	for (auto st: { PluginVolumeState::Creating, PluginVolumeState::Mounted, PluginVolumeState::Unmounted }) {
+		if (name == PluginVolumeStateName(st)) {
+			state = st;
+			return true;
+		}
+	}
+	return false;
 }
 
 std::string
@@ -571,7 +736,7 @@ FormatPluginVolumeRecord(const std::vector<PluginVolumeRecord> &vols)
 	for (const auto &v: vols) {
 		formatstr_cat(text, "kind=%s driver=%s name=%s id=%s tag=%s uid=%lu state=%s", v.kind.c_str(),
 			v.driver.c_str(), v.name.c_str(), v.id.c_str(), v.tag.c_str(), v.uid,
-			v.unmounted ? "unmounted" : "mounted");
+			PluginVolumeStateName(v.state));
 		for (const auto &o: v.other) {
 			text += " " + o;
 		}
@@ -605,10 +770,11 @@ ParsePluginVolumeRecordLine(const std::string &line, PluginVolumeRecord &rec)
 		}
 	}
 	const std::string &kind = f["kind"], &tag = f["tag"], &state = f["state"], &uid_text = f["uid"];
+	PluginVolumeState rec_state = PluginVolumeState::Mounted;
 	if (kind.empty() || kind.find_first_not_of("abcdefghijklmnopqrstuvwxyz") != std::string::npos ||
 		! ValidVolumePluginName(f["driver"]) || ! ValidPluginVolumeName(f["name"]) || f["id"].empty() ||
 		tag.empty() || tag == "." || tag == ".." || tag.find_first_of("/@") != std::string::npos ||
-		(state != "mounted" && state != "unmounted")) {
+		! ParsePluginVolumeState(state, rec_state)) {
 		return false;
 	}
 	char *end = nullptr;
@@ -623,7 +789,7 @@ ParsePluginVolumeRecordLine(const std::string &line, PluginVolumeRecord &rec)
 	rec.id = f["id"];
 	rec.tag = tag;
 	rec.uid = uid;
-	rec.unmounted = state == "unmounted";
+	rec.state = rec_state;
 	rec.other = other;
 	return true;
 }

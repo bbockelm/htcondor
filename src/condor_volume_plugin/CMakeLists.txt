@@ -17,6 +17,6 @@
  #
  ###############################################################
 
-if (LINUX AND CURL_FOUND)
+if (LINUX)
   condor_exe( condor_volume_plugin "condor_volume_plugin.cpp" ${C_LIBEXEC} "${CURL_FOUND};${CONDOR_TOOL_LIBS}" OFF )
 endif()

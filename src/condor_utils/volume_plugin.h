@@ -45,12 +45,13 @@ std::string JsonQuote(std::string_view s);
 // other line is one volume, as space-separated key=value fields:
 //
 //   kind=vm driver=<plugin> name=<volume> id=<mount id> tag=<tag>
-//   uid=<job uid> state=mounted|unmounted
+//   uid=<job uid> state=creating|mounted|unmounted
 //
 // kind says what uses the volume and how to stop it: "vm" (a VM
 // universe job's virtiofsd, which holds the volume's lock file).  state
-// "mounted" means the volume may be mounted.  Other keys are kept as
-// they are.
+// "creating" means the volume may exist but was never mounted, and
+// "mounted" that it may be mounted.  Other keys are kept as they are.
+// Whoever changes a volume's state rewrites the record at once.
 extern const char * const PLUGIN_VOLUMES_RECORD;
 extern const char * const PLUGIN_VOLUMES_RECORD_HEADER;
 
@@ -61,6 +62,12 @@ extern const char * const PLUGIN_VOLUMES_RECORD_HEADER;
 std::string PluginVolumeLockName(const std::string &tag);
 extern const char * const PLUGIN_VOLUME_LOCK_PREFIX;
 
+enum class PluginVolumeState {
+	Creating,
+	Mounted,
+	Unmounted,
+};
+
 struct PluginVolumeRecord {
 	std::string kind{"vm"};
 	std::string driver;
@@ -68,7 +75,7 @@ struct PluginVolumeRecord {
 	std::string id;
 	std::string tag;
 	unsigned long uid{0};
-	bool unmounted{false};
+	PluginVolumeState state{PluginVolumeState::Mounted};
 	// Fields with other keys, as key=value.
 	std::vector<std::string> other;
 };
@@ -109,8 +116,8 @@ bool LockOutVolumeUsers(int lock_fd, const std::string &tag, unsigned long job_u
 	int wait_secs, std::string &err);
 
 // Replaces the record in directory dir_fd (owned by root, writable only
-// by root) with vols, or removes it if vols is empty.  Must be called as
-// root.
+// by root) with vols, or removes it if vols is empty, and syncs it to
+// disk.  Must be called as root.
 bool WritePluginVolumeRecord(int dir_fd, const std::vector<PluginVolumeRecord> &vols,
 	std::string &err);
 
@@ -153,9 +160,13 @@ enum VolumePluginHelperStatus {
 
 #endif // !WIN32
 
-// Removes everything in slot_dir except htcondor/plugin-volumes, which holds
-// the record of volumes that are left.  Runs as root.
-bool RemoveSlotDirExceptPluginVolumes(const std::string &slot_dir);
+// Removes everything in slot_dir except htcondor/plugin-volumes, which
+// holds the record of volumes that are left, if slot_dir and every
+// directory above it can be changed only by root and trusted_uid (or
+// groups root and trusted_gid).  It follows no symbolic link below
+// slot_dir and stays on slot_dir's file system.  Runs as root.
+bool RemoveSlotDirExceptPluginVolumes(const std::string &slot_dir, uid_t trusted_uid,
+	gid_t trusted_gid);
 
 } // namespace htcondor
 

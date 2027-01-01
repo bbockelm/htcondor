@@ -28,11 +28,13 @@
 //   condor_volume_plugin cleanup --slot-dir=DIR --trusted-uid=UID --trusted-gid=GID
 //       --timeout=SECS [--plugin-sockets=DIR] [--plugin-specs=DIR]...
 //
-// mount prints the volume's Mountpoint on stdout.  cleanup, which must
-// run as root, locks out, unmounts and removes the volumes in the record
-// below DIR (see volume_plugin.h), each call with SECS, and keeps in the
-// record the volumes it could not remove.  Errors go to stderr, one line
-// each.  The exit status is a htcondor::VolumePluginHelperStatus.
+// mount prints the volume's Mountpoint on stdout.  An unmount or remove
+// that fails counts as done if the plugin's VolumeDriver.List does not
+// have the volume.  cleanup, which must run as root, locks out, unmounts
+// and removes the volumes in the record below DIR (see volume_plugin.h),
+// each call with SECS, and keeps in the record the volumes it could not
+// remove.  Errors go to stderr, one line each.  The exit status is a
+// htcondor::VolumePluginHelperStatus.
 
 #include "condor_common.h"
 #include "condor_debug.h"
@@ -43,6 +45,7 @@
 #include "picojson/picojson.h"
 
 #include <curl/curl.h>
+#include <sys/file.h>
 #include <sys/un.h>
 
 #include <map>
@@ -232,27 +235,70 @@ plugin_mount(const std::string &sock, const std::string &name, const std::string
 	return VOLUME_PLUGIN_OK;
 }
 
+// Whether the plugin at sock, asked with VolumeDriver.List, does not
+// have volume name.  False if it could not say.
+static bool
+plugin_lacks(const std::string &sock, const std::string &name, long timeout)
+{
+	picojson::object obj;
+	std::string err;
+	if (call(sock, "VolumeDriver.List", "{}", timeout, obj, err) != VOLUME_PLUGIN_OK) {
+		return false;
+	}
+	auto it = obj.find("Volumes");
+	if (it == obj.end() || ! it->second.is<picojson::array>()) {
+		return false;
+	}
+	for (const auto &v: it->second.get<picojson::array>()) {
+		if ( ! v.is<picojson::object>()) {
+			return false;
+		}
+		const auto &vol = v.get<picojson::object>();
+		auto n = vol.find("Name");
+		if (n == vol.end() || ! n->second.is<std::string>() || n->second.get<std::string>() == name) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// Calls method (Unmount or Remove) for volume name.  If that fails and
+// the plugin does not have the volume, that counts as done.
+static int
+plugin_end(const std::string &sock, const char *method, const std::string &name,
+	const std::string *id, long timeout, std::string &err)
+{
+	picojson::object obj;
+	int rc = call(sock, method, name_body(name, id), timeout, obj, err);
+	if (rc != VOLUME_PLUGIN_OK && rc != VOLUME_PLUGIN_UNREACHABLE && plugin_lacks(sock, name, timeout)) {
+		dprintf(D_ALWAYS, "The plugin no longer has volume %s (%s)\n", name.c_str(), one_line(err).c_str());
+		err.clear();
+		return VOLUME_PLUGIN_OK;
+	}
+	return rc;
+}
+
 static int
 plugin_unmount(const std::string &sock, const std::string &name, const std::string &id,
 	long timeout, std::string &err)
 {
-	picojson::object obj;
-	return call(sock, "VolumeDriver.Unmount", name_body(name, &id), timeout, obj, err);
+	return plugin_end(sock, "VolumeDriver.Unmount", name, &id, timeout, err);
 }
 
 static int
 plugin_remove(const std::string &sock, const std::string &name, long timeout, std::string &err)
 {
-	picojson::object obj;
-	return call(sock, "VolumeDriver.Remove", name_body(name, nullptr), timeout, obj, err);
+	return plugin_end(sock, "VolumeDriver.Remove", name, nullptr, timeout, err);
 }
 
 // For each volume in the record below slot_dir: locks out the processes
 // that still serve it, then unmounts and removes it.  A volume that
 // cannot be locked out is not unmounted, and a volume that cannot be
 // unmounted is not removed; both stay in the record, with their lock
-// files, as does a volume whose removal failed.  The record is removed
-// when no volume is left.
+// files, as does a volume whose removal failed.  The record is rewritten
+// after each volume is unmounted or removed, and is removed when no
+// volume is left.  If another cleanup holds the directory of the record,
+// this one leaves it alone.
 static int
 cleanup(const std::string &slot_dir, uid_t trusted_uid, gid_t trusted_gid, long timeout,
 	const VolumePluginPaths &paths)
@@ -265,6 +311,12 @@ cleanup(const std::string &slot_dir, uid_t trusted_uid, gid_t trusted_gid, long 
 		}
 		return VOLUME_PLUGIN_OK;
 	}
+	if (flock(dir_fd, LOCK_EX | LOCK_NB) != 0) {
+		dprintf(D_ALWAYS, "Leaving the volumes from plugins below %s: %s\n", slot_dir.c_str(),
+			errno == EWOULDBLOCK ? "another cleanup is removing them" : strerror(errno));
+		close(dir_fd);
+		return VOLUME_PLUGIN_LEFT;
+	}
 	std::vector<PluginVolumeRecord> vols;
 	if ( ! ReadPluginVolumeRecord(dir_fd, vols, err)) {
 		dprintf(D_ALWAYS, "Leaving the volumes from plugins below %s: %s\n", slot_dir.c_str(), err.c_str());
@@ -272,18 +324,32 @@ cleanup(const std::string &slot_dir, uid_t trusted_uid, gid_t trusted_gid, long 
 		return VOLUME_PLUGIN_LEFT;
 	}
 
-	std::vector<PluginVolumeRecord> left;
-	for (auto &rec: vols) {
+	// The volumes not yet removed, as the record lists them.
+	std::vector<bool> removed(vols.size(), false);
+	auto save = [&]() {
+		std::vector<PluginVolumeRecord> left;
+		for (size_t i = 0; i < vols.size(); ++i) {
+			if ( ! removed[i]) {
+				left.push_back(vols[i]);
+			}
+		}
+		std::string werr;
+		if ( ! WritePluginVolumeRecord(dir_fd, left, werr)) {
+			dprintf(D_ALWAYS, "Cannot update the record of volumes from plugins below %s: %s\n",
+				slot_dir.c_str(), werr.c_str());
+		}
+	};
+
+	for (size_t i = 0; i < vols.size(); ++i) {
+		PluginVolumeRecord &rec = vols[i];
 		// Only the processes serving kind vm can be stopped, by the lock.
 		if (rec.kind != "vm") {
 			dprintf(D_ALWAYS, "Leaving volume %s: unknown kind %s\n", rec.name.c_str(), rec.kind.c_str());
-			left.push_back(rec);
 			continue;
 		}
 		std::string sock;
 		if ( ! FindVolumePlugin(rec.driver, sock, err, paths)) {
 			dprintf(D_ALWAYS, "Cannot remove volume %s left by a job: %s\n", rec.name.c_str(), err.c_str());
-			left.push_back(rec);
 			continue;
 		}
 
@@ -294,7 +360,6 @@ cleanup(const std::string &slot_dir, uid_t trusted_uid, gid_t trusted_gid, long 
 		if (lock_fd < 0 && errno != ENOENT) {
 			dprintf(D_ALWAYS, "Leaving volume %s left by a job: cannot open %s: %s\n",
 				rec.name.c_str(), lock.c_str(), strerror(errno));
-			left.push_back(rec);
 			continue;
 		}
 		if (lock_fd >= 0) {
@@ -308,25 +373,27 @@ cleanup(const std::string &slot_dir, uid_t trusted_uid, gid_t trusted_gid, long 
 			if ( ! ok) {
 				dprintf(D_ALWAYS, "Leaving volume %s left by a job: %s\n", rec.name.c_str(), err.c_str());
 				close(lock_fd);
-				left.push_back(rec);
 				continue;
 			}
 		}
 
-		if ( ! rec.unmounted) {
+		// A volume that was being created was never mounted.
+		if (rec.state == PluginVolumeState::Mounted) {
 			if (plugin_unmount(sock, rec.name, rec.id, timeout, err) != VOLUME_PLUGIN_OK) {
 				dprintf(D_ALWAYS, "Leaving volume %s left by a job: %s\n", rec.name.c_str(),
 					one_line(err).c_str());
-				left.push_back(rec);
 				if (lock_fd >= 0) {
 					close(lock_fd);
 				}
 				continue;
 			}
-			rec.unmounted = true;
+			rec.state = PluginVolumeState::Unmounted;
+			save();
 		}
 		if (plugin_remove(sock, rec.name, timeout, err) == VOLUME_PLUGIN_OK) {
 			dprintf(D_ALWAYS, "Removed volume %s (plugin %s) left by a job\n", rec.name.c_str(), rec.driver.c_str());
+			removed[i] = true;
+			save();
 			unlinkat(dir_fd, (rec.tag + "/" + rec.tag).c_str(), AT_REMOVEDIR);
 			unlinkat(dir_fd, rec.tag.c_str(), AT_REMOVEDIR);
 			if (lock_fd >= 0) {
@@ -335,17 +402,19 @@ cleanup(const std::string &slot_dir, uid_t trusted_uid, gid_t trusted_gid, long 
 		} else {
 			dprintf(D_ALWAYS, "Cannot remove volume %s left by a job: %s\n", rec.name.c_str(),
 				one_line(err).c_str());
-			left.push_back(rec);
 		}
 		if (lock_fd >= 0) {
 			close(lock_fd);
 		}
 	}
-	if ( ! WritePluginVolumeRecord(dir_fd, left, err)) {
-		dprintf(D_ALWAYS, "Cannot update the record of volumes from plugins below %s: %s\n", slot_dir.c_str(), err.c_str());
-	}
+	save();
 	close(dir_fd);
-	return left.empty() ? VOLUME_PLUGIN_OK : VOLUME_PLUGIN_LEFT;
+	for (bool r: removed) {
+		if ( ! r) {
+			return VOLUME_PLUGIN_LEFT;
+		}
+	}
+	return VOLUME_PLUGIN_OK;
 }
 
 static int
