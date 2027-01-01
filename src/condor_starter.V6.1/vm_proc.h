@@ -24,7 +24,7 @@
 #include "os_proc.h"
 #include "vm_gahp_request.h"
 #include "vm_gahp_server.h"
-#include "vm_plugin_volumes.h"
+#include "plugin_volumes.h"
 #include "condor_vm_universe_types.h"
 #include "../condor_procapi/procapi.h"
 
@@ -171,7 +171,7 @@ class VMProc : public OsProc
 		int m_status_error_count;
 
 		// Volumes from volume plugins for the guest.
-		VMPluginVolumes m_plugin_volumes;
+		PluginVolumes m_plugin_volumes;
 
 #define VM_GAHP_REQ_TIMEOUT		300	// 5 mins
 		int m_vmoperation_timeout;

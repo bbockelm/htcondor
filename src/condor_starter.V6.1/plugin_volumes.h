@@ -17,8 +17,8 @@
  *
  ***************************************************************/
 
-#ifndef _CONDOR_VM_PLUGIN_VOLUMES_H
-#define _CONDOR_VM_PLUGIN_VOLUMES_H
+#ifndef _CONDOR_PLUGIN_VOLUMES_H
+#define _CONDOR_PLUGIN_VOLUMES_H
 
 #include "mount_volumes.h"
 
@@ -33,16 +33,16 @@
 // mountpoint is not exported itself: the starter makes the root-owned
 // directories
 //
-//     <slot dir>/htcondor/vm-volumes/<tag>/<tag>
+//     <slot dir>/htcondor/plugin-volumes/<tag>/<tag>
 //
-// and exports <slot dir>/htcondor/vm-volumes/<tag> (with base
-// <slot dir>/htcondor/vm-volumes) under the tag.  The VM helper's
+// and exports <slot dir>/htcondor/plugin-volumes/<tag> (with base
+// <slot dir>/htcondor/plugin-volumes) under the tag.  The VM helper's
 // virtiofs launcher bind-mounts the plugin's mountpoint on the inner
 // <tag> directory, in a mount namespace of its own, just before it
 // starts virtiofsd; so the guest sees the volume as the directory <tag>
 // at the top of the tag's file system, and the host's mount table never
 // has the bind mount.  The launcher also takes a shared lock on the
-// root-owned file <slot dir>/htcondor/vm-volumes/lock@<tag>, which
+// root-owned file <slot dir>/htcondor/plugin-volumes/lock@<tag>, which
 // virtiofsd inherits, so the starter can tell when nothing serves the
 // volume any more.
 //
@@ -51,12 +51,12 @@
 // mount and one minute for the others, as dockerd allows, and the helper
 // is killed if it takes much longer; the Unmounts when the guest has
 // stopped run at the same time.
-class VMPluginVolumes {
+class PluginVolumes {
 public:
-	VMPluginVolumes() = default;
-	~VMPluginVolumes();
-	VMPluginVolumes(const VMPluginVolumes &) = delete;
-	VMPluginVolumes &operator=(const VMPluginVolumes &) = delete;
+	PluginVolumes() = default;
+	~PluginVolumes();
+	PluginVolumes(const PluginVolumes &) = delete;
+	PluginVolumes &operator=(const PluginVolumes &) = delete;
 
 	// Creates and mounts volume name for the guest's tag (a valid tag),
 	// and sets source and base, the directory to export and its base, and

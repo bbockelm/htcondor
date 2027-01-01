@@ -24,7 +24,7 @@
 #include "my_popen.h"
 #include "starter.h"
 #include "volume_plugin.h"
-#include "vm_plugin_volumes.h"
+#include "plugin_volumes.h"
 
 #include <memory>
 
@@ -38,7 +38,7 @@ static const int LOCKOUT_WAIT = 10;
 // How much longer than its calls condor_volume_plugin may take.
 static const int HELPER_MARGIN = 10;
 
-VMPluginVolumes::~VMPluginVolumes()
+PluginVolumes::~PluginVolumes()
 {
 	Release();
 }
@@ -46,7 +46,7 @@ VMPluginVolumes::~VMPluginVolumes()
 #if defined(WIN32)
 
 bool
-VMPluginVolumes::Acquire(const std::string &, const std::string &,
+PluginVolumes::Acquire(const std::string &, const std::string &,
 	const htcondor::VolumePluginOptions &, std::string &, std::string &,
 	std::string &, std::string &err)
 {
@@ -55,13 +55,13 @@ VMPluginVolumes::Acquire(const std::string &, const std::string &,
 }
 
 bool
-VMPluginVolumes::Unmount(std::string &)
+PluginVolumes::Unmount(std::string &)
 {
 	return true;
 }
 
 void
-VMPluginVolumes::Release()
+PluginVolumes::Release()
 {
 }
 
@@ -166,7 +166,7 @@ volume_args(const std::string &socket, const std::string &name, const std::strin
 }
 
 bool
-VMPluginVolumes::prepareDir(std::string &err)
+PluginVolumes::prepareDir(std::string &err)
 {
 	if (m_dir_fd >= 0) {
 		return true;
@@ -182,27 +182,27 @@ VMPluginVolumes::prepareDir(std::string &err)
 	if (htcondor_fd < 0) {
 		return false;
 	}
-	m_dir_fd = make_root_dir(htcondor_fd, htcondor_dir, "vm-volumes", err);
+	m_dir_fd = make_root_dir(htcondor_fd, htcondor_dir, "plugin-volumes", err);
 	close(htcondor_fd);
 	if (m_dir_fd < 0) {
 		return false;
 	}
-	m_dir = htcondor_dir + "/vm-volumes";
+	m_dir = htcondor_dir + "/plugin-volumes";
 	return true;
 }
 
 bool
-VMPluginVolumes::writeRecord(std::string &err)
+PluginVolumes::writeRecord(std::string &err)
 {
 	std::vector<htcondor::PluginVolumeRecord> recs;
 	for (const auto &v: m_vols) {
-		recs.push_back({ v.driver, v.name, v.id, v.tag, (unsigned long)get_user_uid(), v.unmounted });
+		recs.push_back({ "vm", v.driver, v.name, v.id, v.tag, (unsigned long)get_user_uid(), v.unmounted, {} });
 	}
 	return htcondor::WritePluginVolumeRecord(m_dir_fd, recs, err);
 }
 
 bool
-VMPluginVolumes::Acquire(const std::string &name, const std::string &tag,
+PluginVolumes::Acquire(const std::string &name, const std::string &tag,
 	const htcondor::VolumePluginOptions &opts, std::string &source, std::string &base,
 	std::string &mountpoint, std::string &err)
 {
@@ -311,7 +311,7 @@ VMPluginVolumes::Acquire(const std::string &name, const std::string &tag,
 }
 
 bool
-VMPluginVolumes::Unmount(std::string &errors)
+PluginVolumes::Unmount(std::string &errors)
 {
 	errors.clear();
 	auto add_error = [&errors](const Vol &v, const std::string &err) {
@@ -372,7 +372,7 @@ VMPluginVolumes::Unmount(std::string &errors)
 }
 
 void
-VMPluginVolumes::Release()
+PluginVolumes::Release()
 {
 	if (m_vols.empty() && m_dir_fd < 0) {
 		return;

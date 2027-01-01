@@ -31,7 +31,7 @@
 #include <map>
 
 #ifndef WIN32
-// Volumes from plugins that a VM job's starter left are removed by
+// Volumes from plugins that a job's starter left are removed by
 // condor_volume_plugin cleanup, with this many seconds for each call to
 // a plugin, and this many for the whole helper.
 static const int PLUGIN_VOLUME_CLEANUP_TIMEOUT = 20;
@@ -392,7 +392,7 @@ cleanup_execute_dirs(const std::string &exec_path)
 		execute_dir.Rewind();
 		while (execute_dir.Next()) {
 			check_recovery_file(execute_dir.GetFullPath(), true);
-			// A directory with volumes from plugins that a VM job's
+			// A directory with volumes from plugins that a job's
 			// starter left goes once a helper has removed them.
 			std::string path = execute_dir.GetFullPath();
 			if ( ! start_plugin_volume_cleanup(path,
@@ -512,7 +512,7 @@ cleanup_execute_dir(int pid, const char *exec_path, const char * lv_name, bool r
 	check_recovery_file(pid_dir_path, abnormal_exit);
 
 #ifndef WIN32
-	// Volumes from plugins that a VM job's starter left: a helper removes
+	// Volumes from plugins that a job's starter left: a helper removes
 	// them before the rest of the cleanup, since the slot directory lists
 	// them.
 	std::string exec_dir = exec_path;

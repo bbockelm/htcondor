@@ -263,7 +263,7 @@ vm_scratch_dir()
 // a volume is refused.
 static bool
 resolve_vm_volumes(const std::string &vm_type, ClassAd *job_ad,
-	VMPluginVolumes &plugin_volumes, ClassAd &attrs, std::string &hold_reason)
+	PluginVolumes &plugin_volumes, ClassAd &attrs, std::string &hold_reason)
 {
 	int count = 0;
 	attrs.Assign("VM_VOLUME_COUNT", count);
@@ -387,7 +387,7 @@ resolve_vm_volumes(const std::string &vm_type, ClassAd *job_ad,
 			}
 		}
 		// A volume from a plugin is exported from directories the
-		// starter makes; see VMPluginVolumes.
+		// starter makes; see PluginVolumes.
 		if (vol.plugin) {
 			std::string err, volume_name = vol.source;
 			if ( ! plugin_volumes.Acquire(volume_name, vol.target, plugin_opts[i], vol.source,
@@ -614,7 +614,7 @@ VMProc::StartJob()
 
 	// Volumes from plugins are released if the VM does not start.
 	struct ReleaseOnFailure {
-		VMPluginVolumes &vols;
+		PluginVolumes &vols;
 		bool started{false};
 		~ReleaseOnFailure() { if ( ! started) { vols.Release(); } }
 	} release_on_failure{m_plugin_volumes};

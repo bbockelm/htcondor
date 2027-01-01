@@ -4425,7 +4425,7 @@ A volume can also come from a Docker volume plugin, for example one that
 mounts a network file system for each job. Docker itself need not be
 installed. The plugin must be installed where Docker would find it, and
 must listen on a Unix socket. HTCondor calls the plugin through
-*condor_volume_plugin*, which is installed with the *condor_vm-gahp*.
+*condor_volume_plugin*.
 
 Set :macro:`VM_VOLUME_DIR_xxx_TYPE` to ``volume``. The source in
 :macro:`VM_VOLUME_DIR_xxx` is then the name of the volume, and

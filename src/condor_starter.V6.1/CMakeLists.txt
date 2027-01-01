@@ -40,6 +40,7 @@ local_user_log.cpp
 NTsenders.cpp
 os_proc.cpp
 parallel_proc.cpp
+plugin_volumes.cpp
 remote_proc.cpp
 script_proc.cpp
 singularity.cpp
@@ -56,7 +57,6 @@ user_proc.cpp
 vanilla_proc.cpp
 vm_gahp_request.cpp
 vm_gahp_server.cpp
-vm_plugin_volumes.cpp
 vm_proc.cpp
 )
 

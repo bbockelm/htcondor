@@ -4251,7 +4251,7 @@ Starter::removeTempExecuteDir([[maybe_unused]] int& exit_code, const char * move
 		dprintf(D_ALWAYS, "Error: chdir(%s) failed: %s\n", Execute, strerror(errno));
 	}
 
-	// The volumes a VM job got from plugins, if they were not released
+	// The volumes a job got from plugins, if they were not released
 	// (as after an EXCEPT).  Those left stay in their record, which the
 	// condor_startd reads when it cleans up the slot.
 	bool plugin_volumes_left = false;
