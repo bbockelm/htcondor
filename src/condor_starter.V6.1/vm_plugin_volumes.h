@@ -46,9 +46,11 @@
 // virtiofsd inherits, so the starter can tell when nothing serves the
 // volume any more.
 //
-// Each call to a plugin blocks the starter, for at most two minutes for
-// a mount and one minute for the others, as dockerd allows; the
-// Unmounts when the guest has stopped run at the same time.
+// The starter calls the plugins through condor_volume_plugin, run as
+// root.  Each call blocks the starter, for at most two minutes for a
+// mount and one minute for the others, as dockerd allows, and the helper
+// is killed if it takes much longer; the Unmounts when the guest has
+// stopped run at the same time.
 class VMPluginVolumes {
 public:
 	VMPluginVolumes() = default;
@@ -69,9 +71,9 @@ public:
 	// when the guest has stopped.  First, it kills any process that still
 	// serves a volume (see htcondor::LockOutVolumeUsers), and does not
 	// unmount a volume if one remains.  Returns false if that happened or
-	// a plugin failed or refused, with errors set to the reasons (logged
-	// as well).  A plugin may use its reply to report that the job's
-	// writes did not all reach storage.
+	// an Unmount failed, with errors set to which volumes and why; a
+	// plugin's own error goes only to the log.  A plugin may use its
+	// reply to report that the job's writes did not all reach storage.
 	bool Unmount(std::string &errors);
 
 	// Unmounts (logging any error) the volumes still mounted, removes
@@ -102,6 +104,7 @@ private:
 	bool writeRecord(std::string &err);
 
 	std::vector<Vol> m_vols;
+	std::string m_helper;
 	std::string m_dir;
 	int m_dir_fd{-1};
 };

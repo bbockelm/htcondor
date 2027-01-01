@@ -4424,7 +4424,8 @@ Volumes from Docker Volume Plugins
 A volume can also come from a Docker volume plugin, for example one that
 mounts a network file system for each job. Docker itself need not be
 installed. The plugin must be installed where Docker would find it, and
-must listen on a Unix socket.
+must listen on a Unix socket. HTCondor calls the plugin through
+*condor_volume_plugin*, which is installed with the *condor_vm-gahp*.
 
 Set :macro:`VM_VOLUME_DIR_xxx_TYPE` to ``volume``. The source in
 :macro:`VM_VOLUME_DIR_xxx` is then the name of the volume, and
@@ -4475,7 +4476,7 @@ the *condor_starter* fails. It does not remove a volume that a process
 still uses or that the plugin fails to unmount; the *condor_startd* tries
 again when it cleans up the slot and when it starts. The *condor_startd* advertises
 ``HasVMVolume<NAME>`` for a volume from a plugin only while it finds the
-plugin.
+plugin and *condor_volume_plugin*.
 
 Further reading: `Docker volume plugins
 <https://docs.docker.com/engine/extend/plugins_volume/>`__.

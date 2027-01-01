@@ -163,7 +163,7 @@ machine within the pool. They specify items related to the
     ``HasVMVolume<NAME> = True`` for each one, so that jobs can match on
     it, when it advertises :ad-attr:`HasVMVolumes` as ``True``. For a
     volume from a Docker volume plugin, it does so only while it finds
-    the plugin.
+    the plugin and *condor_volume_plugin*.
 
 :macro-def:`VM_MOUNT_VOLUMES[Virtual Machines]`
     A list of the volumes, each defined by :macro:`VM_VOLUME_DIR_xxx`, that

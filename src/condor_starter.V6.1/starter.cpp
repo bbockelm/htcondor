@@ -64,12 +64,15 @@
 #include <optional>
 #include "guidance.h"
 #include "volume_plugin.h"
+#include "my_popen.h"
 #ifdef WIN32
 #include <codecvt> // for utf8 to wchar
 #endif
 
-// Seconds for each call to a volume plugin when cleaning up.
+// Seconds for each call to a volume plugin when cleaning up, and for all
+// of the cleanup.
 static const int PLUGIN_VOLUME_CLEANUP_TIMEOUT = 20;
+static const int PLUGIN_VOLUME_CLEANUP_WAIT = 180;
 
 
 extern void main_shutdown_fast();
@@ -4177,6 +4180,51 @@ Starter::updateX509Proxy( int cmd, Stream* s )
 }
 
 
+#if !defined(WIN32)
+// Runs condor_volume_plugin cleanup for slot_dir, as root, and waits for
+// it.  Returns true if it left no volume.
+bool
+Starter::cleanupPluginVolumes(const char *slot_dir)
+{
+	std::string helper;
+	if ( ! htcondor::FindVolumePluginHelper(helper)) {
+		dprintf(D_ALWAYS, "Leaving the volumes from plugins below %s: cannot run %s\n",
+			slot_dir, helper.c_str());
+		return false;
+	}
+	ArgList args;
+	args.AppendArg(helper);
+	args.AppendArg("cleanup");
+	args.AppendArg(std::string("--slot-dir=") + slot_dir);
+	args.AppendArg("--trusted-uid=" + std::to_string((unsigned long)get_condor_uid()));
+	args.AppendArg("--trusted-gid=" + std::to_string((unsigned long)get_condor_gid()));
+	args.AppendArg("--timeout=" + std::to_string(PLUGIN_VOLUME_CLEANUP_TIMEOUT));
+	TemporaryPrivSentry sentry(PRIV_ROOT);
+	MyPopenTimer pgm;
+	int rc = pgm.start_program(args, MyPopenTimer::WITH_STDERR, nullptr, MyPopenTimer::DROP_PRIVS);
+	if (rc != 0) {
+		dprintf(D_ALWAYS, "Leaving the volumes from plugins below %s: cannot run %s: %s\n",
+			slot_dir, helper.c_str(), strerror(rc));
+		return false;
+	}
+	int status = 0;
+	bool exited = pgm.wait_for_exit(PLUGIN_VOLUME_CLEANUP_WAIT, &status);
+	if ( ! exited) {
+		pgm.close_program(1);
+	}
+	const char *out = pgm.output().data();
+	for (const auto &line: StringTokenIterator(out ? out : "", "\n")) {
+		dprintf(D_ALWAYS, "condor_volume_plugin: %s\n", line.c_str());
+	}
+	if ( ! exited) {
+		dprintf(D_ALWAYS, "condor_volume_plugin cleanup took longer than %d seconds; killed it\n",
+			PLUGIN_VOLUME_CLEANUP_WAIT);
+		return false;
+	}
+	return WIFEXITED(status) && WEXITSTATUS(status) == htcondor::VOLUME_PLUGIN_OK;
+}
+#endif
+
 bool
 Starter::removeTempExecuteDir([[maybe_unused]] int& exit_code, const char * move_to)
 {
@@ -4211,8 +4259,9 @@ Starter::removeTempExecuteDir([[maybe_unused]] int& exit_code, const char * move
 	const char *slot_dir = GetSlotDir();
 	if (slot_dir && slot_dir[0] && strcmp(slot_dir, GetWorkingDir(WD::OUTER)) != 0) {
 		TemporaryPrivSentry sentry(PRIV_ROOT);
-		plugin_volumes_left = ! htcondor::CleanupPluginVolumeRecord(slot_dir, get_condor_uid(),
-			get_condor_gid(), PLUGIN_VOLUME_CLEANUP_TIMEOUT);
+		if (htcondor::HasPluginVolumeRecord(slot_dir, get_condor_uid(), get_condor_gid())) {
+			plugin_volumes_left = ! cleanupPluginVolumes(slot_dir);
+		}
 	}
 #endif
 

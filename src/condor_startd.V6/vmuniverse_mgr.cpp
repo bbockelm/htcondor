@@ -341,12 +341,17 @@ VMUniverseMgr::publish( ClassAd* ad)
 		param(vm_volumes, "VM_VOLUMES");
 		for( const auto& volume: StringTokenIterator(vm_volumes) ) {
 #if !defined(WIN32)
-			// A volume from a plugin, only while the plugin is there
-			std::string driver, sock, err;
+			// A volume from a plugin, only while the plugin and
+			// condor_volume_plugin are there
+			std::string driver, sock, err, helper;
 			bool found = true;
 			if( htcondor::VolumePluginDriverName("VM", volume, ad, driver) ) {
 				TemporaryPrivSentry sentry(PRIV_ROOT);
 				found = htcondor::FindVolumePlugin(driver, sock, err);
+				if( found && ! htcondor::FindVolumePluginHelper(helper) ) {
+					formatstr(err, "%s is not executable", helper.c_str());
+					found = false;
+				}
 			}
 			if( ! found ) {
 				dprintf(D_FULLDEBUG, "Not advertising VM volume %s: %s\n", volume.c_str(), err.c_str());

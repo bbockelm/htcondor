@@ -646,12 +646,6 @@ run_sandboxed(const VirtiofsLauncherArgs &args, int shared_fd, int exe_fd,
 int
 main(int argc, char *argv[])
 {
-	// For the condor_startd; see htcondor::CleanupPluginVolumesCommand().
-	if (argc > 1 && strncmp(argv[1], "--cleanup-plugin-volumes=", 25) == 0) {
-		dprintf_config_tool("TOOL", "");
-		return htcondor::CleanupPluginVolumesCommand(argc, argv, Me);
-	}
-
 	VirtiofsLauncherArgs args;
 	std::string err;
 	int rc = parse_virtiofs_launcher_args(argc, argv, args, err);

@@ -31,10 +31,9 @@
 #include <map>
 
 #ifndef WIN32
-// Volumes from plugins that a VM job's starter left are removed by a
-// helper, condor_virtiofs_launcher --cleanup-plugin-volumes, with this
-// many seconds for each call to a plugin, and this many for the whole
-// helper.
+// Volumes from plugins that a VM job's starter left are removed by
+// condor_volume_plugin cleanup, with this many seconds for each call to
+// a plugin, and this many for the whole helper.
 static const int PLUGIN_VOLUME_CLEANUP_TIMEOUT = 20;
 static const int PLUGIN_VOLUME_HELPER_TIMEOUT = 600;
 
@@ -85,16 +84,17 @@ start_plugin_volume_cleanup(const std::string &slot_dir, std::function<void(bool
 	if ( ! htcondor::HasPluginVolumeRecord(slot_dir, get_condor_uid(), get_condor_gid())) {
 		return false;
 	}
-	std::string launcher;
-	param(launcher, "VM_VIRTIOFS_LAUNCHER");
+	std::string helper_path;
+	bool have_helper = htcondor::FindVolumePluginHelper(helper_path);
 	if (PluginVolumeHelperReaper < 0) {
 		PluginVolumeHelperReaper = daemonCore->Register_Reaper("plugin volume cleanup",
 			[](int pid, int status) { return reap_plugin_volume_helper(pid, status); },
 			"plugin volume cleanup");
 	}
 	ArgList args;
-	args.AppendArg(launcher);
-	args.AppendArg("--cleanup-plugin-volumes=" + slot_dir);
+	args.AppendArg(helper_path);
+	args.AppendArg("cleanup");
+	args.AppendArg("--slot-dir=" + slot_dir);
 	args.AppendArg("--trusted-uid=" + std::to_string((unsigned long)get_condor_uid()));
 	args.AppendArg("--trusted-gid=" + std::to_string((unsigned long)get_condor_gid()));
 	args.AppendArg("--timeout=" + std::to_string(PLUGIN_VOLUME_CLEANUP_TIMEOUT));
@@ -102,10 +102,10 @@ start_plugin_volume_cleanup(const std::string &slot_dir, std::function<void(bool
 	std::string create_err;
 	OptionalCreateProcessArgs cp_args(create_err);
 	cp_args.priv(PRIV_ROOT).reaperID(PluginVolumeHelperReaper).std(std_fds);
-	int pid = launcher.empty() ? FALSE : daemonCore->CreateProcessNew(launcher, args, cp_args);
+	int pid = have_helper ? daemonCore->CreateProcessNew(helper_path, args, cp_args) : FALSE;
 	if (pid == FALSE) {
 		dprintf(D_ALWAYS, "Cannot run %s to remove the volumes from plugins below %s: %s\n",
-			launcher.c_str(), slot_dir.c_str(), create_err.c_str());
+			helper_path.c_str(), slot_dir.c_str(), have_helper ? create_err.c_str() : "not executable");
 		done(true);
 		return true;
 	}

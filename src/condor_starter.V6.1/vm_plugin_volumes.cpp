@@ -21,13 +21,12 @@
 #include "condor_debug.h"
 #include "condor_uid.h"
 #include "stl_string_utils.h"
+#include "my_popen.h"
 #include "starter.h"
 #include "volume_plugin.h"
 #include "vm_plugin_volumes.h"
 
-#include <functional>
-#include <system_error>
-#include <thread>
+#include <memory>
 
 extern class Starter *starter;
 
@@ -36,6 +35,8 @@ static const int MOUNT_TIMEOUT = 120;
 static const int CALL_TIMEOUT = 60;
 // How long the processes still serving a volume have to exit once killed.
 static const int LOCKOUT_WAIT = 10;
+// How much longer than its calls condor_volume_plugin may take.
+static const int HELPER_MARGIN = 10;
 
 VMPluginVolumes::~VMPluginVolumes()
 {
@@ -84,6 +85,84 @@ make_root_dir(int dir_fd, const std::string &dir, const std::string &name, std::
 		return -1;
 	}
 	return fd;
+}
+
+// Starts condor_volume_plugin cmd as root, with args and the timeout for
+// its call.
+static bool
+start_helper(MyPopenTimer &pgm, const std::string &helper, const char *cmd,
+	const std::vector<std::string> &args, int timeout)
+{
+	ArgList al;
+	al.AppendArg(helper);
+	al.AppendArg(cmd);
+	for (const auto &a: args) {
+		al.AppendArg(a);
+	}
+	al.AppendArg("--timeout=" + std::to_string(timeout));
+	TemporaryPrivSentry sentry(PRIV_ROOT);
+	int rc = pgm.start_program(al, MyPopenTimer::WITH_STDERR, nullptr, MyPopenTimer::DROP_PRIVS);
+	if (rc != 0) {
+		dprintf(D_ERROR, "Cannot run %s: %s\n", helper.c_str(), strerror(rc));
+		return false;
+	}
+	return true;
+}
+
+// Waits for the condor_volume_plugin that pgm started with timeout, and
+// kills it if it takes much longer.  Returns its exit status, or -1,
+// and sets output to what it printed.  Logs its errors, which may name
+// the plugin's files.
+static int
+finish_helper(MyPopenTimer &pgm, const char *what, const std::string &name, int timeout,
+	std::string &output)
+{
+	int status = 0;
+	bool exited = pgm.wait_for_exit(timeout + HELPER_MARGIN, &status);
+	if ( ! exited) {
+		TemporaryPrivSentry sentry(PRIV_ROOT);
+		pgm.close_program(1);
+	}
+	const char *out = pgm.output().data();
+	output = out ? out : "";
+	if ( ! exited) {
+		dprintf(D_ERROR, "%s volume %s: condor_volume_plugin took too long; killed it\n",
+			what, name.c_str());
+		return -1;
+	}
+	if ( ! WIFEXITED(status)) {
+		dprintf(D_ERROR, "%s volume %s: condor_volume_plugin died (status %d)\n",
+			what, name.c_str(), status);
+		return -1;
+	}
+	int rc = WEXITSTATUS(status);
+	if (rc != htcondor::VOLUME_PLUGIN_OK) {
+		trim(output);
+		dprintf(D_ERROR, "%s volume %s: %s (status %d)\n", what, name.c_str(), output.c_str(), rc);
+	}
+	return rc;
+}
+
+// Runs condor_volume_plugin cmd and waits for it.
+static int
+run_helper(const std::string &helper, const char *cmd, const char *what, const std::string &name,
+	const std::vector<std::string> &args, int timeout, std::string &output)
+{
+	MyPopenTimer pgm;
+	if ( ! start_helper(pgm, helper, cmd, args, timeout)) {
+		return -1;
+	}
+	return finish_helper(pgm, what, name, timeout, output);
+}
+
+static std::vector<std::string>
+volume_args(const std::string &socket, const std::string &name, const std::string *id)
+{
+	std::vector<std::string> args = { "--socket=" + socket, "--name=" + name };
+	if (id) {
+		args.push_back("--id=" + *id);
+	}
+	return args;
 }
 
 bool
@@ -146,6 +225,10 @@ VMPluginVolumes::Acquire(const std::string &name, const std::string &tag,
 	vol.tag = tag;
 	formatstr(vol.id, "htcondor-%d-%lld-%zu", (int)getpid(), (long long)time(nullptr), m_vols.size());
 
+	if ( ! htcondor::FindVolumePluginHelper(m_helper)) {
+		err = "volumes from plugins need condor_volume_plugin";
+		return false;
+	}
 	TemporaryPrivSentry sentry(PRIV_ROOT);
 	if ( ! htcondor::FindVolumePlugin(vol.driver, vol.socket, err)) {
 		return false;
@@ -154,15 +237,16 @@ VMPluginVolumes::Acquire(const std::string &name, const std::string &tag,
 		return false;
 	}
 
-	std::vector<std::pair<std::string, std::string>> plugin_opts = opts.opts;
-	plugin_opts.emplace_back("peer_uid", std::to_string((unsigned long)get_user_uid()));
-	htcondor::VolumePluginClient client(vol.socket, CALL_TIMEOUT);
+	std::vector<std::string> args = volume_args(vol.socket, name, nullptr);
+	for (const auto &[k, v]: opts.opts) {
+		args.push_back("--opt=" + k + "=" + v);
+	}
+	args.push_back("--opt=peer_uid=" + std::to_string((unsigned long)get_user_uid()));
 	dprintf(D_ALWAYS, "Creating volume %s with plugin %s (%s)\n", name.c_str(),
 		vol.driver.c_str(), vol.socket.c_str());
 	// The plugin's errors go only to this log: they may name its files.
-	std::string plugin_err;
-	if ( ! client.Create(name, plugin_opts, plugin_err)) {
-		dprintf(D_ERROR, "Creating volume %s: %s\n", name.c_str(), plugin_err.c_str());
+	std::string output;
+	if (run_helper(m_helper, "create", "Creating", name, args, CALL_TIMEOUT, output) != 0) {
 		err = "could not create the volume; see the starter log";
 		return false;
 	}
@@ -172,16 +256,24 @@ VMPluginVolumes::Acquire(const std::string &name, const std::string &tag,
 	m_vols.push_back(vol);
 	Vol &v = m_vols.back();
 	if ( ! writeRecord(err)) {
-		if ( ! client.Remove(name, plugin_err)) {
-			dprintf(D_ERROR, "Removing volume %s: %s\n", name.c_str(), plugin_err.c_str());
-		}
+		run_helper(m_helper, "remove", "Removing", name, volume_args(v.socket, name, nullptr),
+			CALL_TIMEOUT, output);
 		m_vols.pop_back();
 		return false;
 	}
-	client.setTimeout(MOUNT_TIMEOUT);
 	v.mounted = true;
-	if ( ! client.Mount(name, v.id, mountpoint, plugin_err)) {
-		dprintf(D_ERROR, "Mounting volume %s: %s\n", name.c_str(), plugin_err.c_str());
+	if (run_helper(m_helper, "mount", "Mounting", name, volume_args(v.socket, name, &v.id),
+			MOUNT_TIMEOUT, output) != 0) {
+		err = "could not mount the volume; see the starter log";
+		return false;
+	}
+	if ( ! output.empty() && output.back() == '\n') {
+		output.pop_back();
+	}
+	mountpoint = output;
+	if (mountpoint.find('\n') != std::string::npos) {
+		dprintf(D_ERROR, "Mounting volume %s: unexpected output from condor_volume_plugin: %s\n",
+			name.c_str(), mountpoint.c_str());
 		err = "could not mount the volume; see the starter log";
 		return false;
 	}
@@ -233,8 +325,8 @@ VMPluginVolumes::Unmount(std::string &errors)
 	TemporaryPrivSentry sentry(PRIV_ROOT);
 	struct Call {
 		Vol *v{nullptr};
-		bool ok{false};
-		std::string err;
+		std::unique_ptr<MyPopenTimer> pgm;
+		bool started{false};
 	};
 	std::vector<Call> calls;
 	for (auto &v: m_vols) {
@@ -259,31 +351,20 @@ VMPluginVolumes::Unmount(std::string &errors)
 	}
 
 	// An Unmount may wait for the plugin to write out the job's data, so
-	// all of them run at once, one thread each.  The threads only talk to
-	// the plugins.
-	auto unmount = [](Call &c) {
-		htcondor::VolumePluginClient client(c.v->socket, CALL_TIMEOUT);
-		c.ok = client.Unmount(c.v->name, c.v->id, c.err);
-	};
-	std::vector<std::thread> threads;
+	// all of them run at once.
 	for (auto &c: calls) {
-		try {
-			threads.emplace_back(unmount, std::ref(c));
-		} catch (const std::system_error &) {
-			unmount(c);
-		}
+		c.pgm = std::make_unique<MyPopenTimer>();
+		c.started = start_helper(*c.pgm, m_helper, "unmount",
+			volume_args(c.v->socket, c.v->name, &c.v->id), CALL_TIMEOUT);
 	}
-	for (auto &t: threads) {
-		t.join();
-	}
-
-	for (const auto &c: calls) {
-		if (c.ok) {
+	for (auto &c: calls) {
+		std::string output;
+		int rc = c.started ? finish_helper(*c.pgm, "Unmounting", c.v->name, CALL_TIMEOUT, output) : -1;
+		if (rc == htcondor::VOLUME_PLUGIN_OK) {
 			dprintf(D_ALWAYS, "Unmounted volume %s\n", c.v->name.c_str());
 			c.v->unmounted = true;
 		} else {
-			dprintf(D_ERROR, "Unmounting volume %s: %s\n", c.v->name.c_str(), c.err.c_str());
-			add_error(*c.v, c.err);
+			add_error(*c.v, "the unmount failed; see the starter log");
 			c.v->left = true;
 		}
 	}
@@ -305,14 +386,13 @@ VMPluginVolumes::Release()
 	std::vector<Vol> left;
 	for (auto it = m_vols.rbegin(); it != m_vols.rend(); ++it) {
 		Vol &v = *it;
-		htcondor::VolumePluginClient client(v.socket, CALL_TIMEOUT);
-		std::string err;
+		std::string output;
 		if (v.left) {
 			dprintf(D_ALWAYS, "Leaving volume %s\n", v.name.c_str());
-		} else if (client.Remove(v.name, err)) {
+		} else if (run_helper(m_helper, "remove", "Removing", v.name, volume_args(v.socket, v.name, nullptr),
+				CALL_TIMEOUT, output) == htcondor::VOLUME_PLUGIN_OK) {
 			dprintf(D_ALWAYS, "Removed volume %s\n", v.name.c_str());
 		} else {
-			dprintf(D_ERROR, "Removing volume %s: %s\n", v.name.c_str(), err.c_str());
 			v.left = true;
 		}
 		if (m_dir_fd >= 0 && ! v.left) {

@@ -475,6 +475,9 @@ private:
 		/// Remove the execute/dir_<pid> directory
 		/// Argument exit_code: override Starter exit code with value
 	virtual bool removeTempExecuteDir(int& exit_code, const char * move_to);
+	// Removes the volumes from plugins that a VM job left below slot_dir
+	// (see vm_plugin_volumes.h).  Returns true if none are left.
+	bool cleanupPluginVolumes(const char *slot_dir);
 
 		/**
 		   Iterate through a UserProc list and have each UserProc
