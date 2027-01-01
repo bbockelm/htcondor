@@ -78,6 +78,7 @@
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 
 #include <string>
@@ -220,10 +221,22 @@ bind_plugin_mountpoint(const VirtiofsLauncherArgs &args, std::string &err)
 		return false;
 	}
 
+	// The target is opened by name from its parent, before and after the
+	// bind mount, so that the second open finds the new mount.
 	std::string target = args.shared_dir + "/" + args.plugin_dir;
-	int target_fd = htcondor::OpenVolumeDirBelow(base_fd, args.base, target, err);
+	int target_parent_fd = htcondor::OpenVolumeDirBelow(base_fd, args.base, args.shared_dir, err);
 	close(base_fd);
+	if (target_parent_fd < 0) {
+		return false;
+	}
+	auto open_target = [&]() {
+		return openat(target_parent_fd, args.plugin_dir.c_str(),
+			O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	};
+	int target_fd = open_target();
 	if (target_fd < 0) {
+		formatstr(err, "cannot open %s: %s", target.c_str(), strerror(errno));
+		close(target_parent_fd);
 		return false;
 	}
 
@@ -235,28 +248,63 @@ bind_plugin_mountpoint(const VirtiofsLauncherArgs &args, std::string &err)
 	int parent_fd = htcondor::OpenVolumeBaseTrusted(parent, 0, 0, err);
 	if (parent_fd < 0) {
 		close(target_fd);
+		close(target_parent_fd);
 		return false;
 	}
 	int source_fd = htcondor::OpenVolumeDirBelow(parent_fd, parent, mp, err);
 	close(parent_fd);
 	if (source_fd < 0) {
 		close(target_fd);
+		close(target_parent_fd);
 		return false;
+	}
+
+	// The bind mount keeps the source mount's flags, such as read-only,
+	// and adds nosuid and nodev.
+	struct statvfs sv;
+	unsigned long flags = MS_BIND | MS_REMOUNT | MS_NOSUID | MS_NODEV;
+	bool ok = fstatvfs(source_fd, &sv) == 0;
+	if ( ! ok) {
+		formatstr(err, "cannot read the mount flags of %s: %s", mp.c_str(), strerror(errno));
+	} else {
+		const struct { unsigned long st, ms; } flag_map[] = {
+			{ ST_RDONLY, MS_RDONLY }, { ST_NOEXEC, MS_NOEXEC }, { ST_NOATIME, MS_NOATIME },
+			{ ST_NODIRATIME, MS_NODIRATIME }, { ST_RELATIME, MS_RELATIME },
+		};
+		for (const auto &f: flag_map) {
+			if (sv.f_flag & f.st) {
+				flags |= f.ms;
+			}
+		}
+		if ( ! (sv.f_flag & (ST_NOATIME | ST_RELATIME))) {
+			flags |= MS_STRICTATIME;
+		}
 	}
 
 	std::string source_path, target_path;
 	formatstr(source_path, "/proc/self/fd/%d", source_fd);
 	formatstr(target_path, "/proc/self/fd/%d", target_fd);
-	bool ok = mount(source_path.c_str(), target_path.c_str(), nullptr, MS_BIND, nullptr) == 0;
-	if ( ! ok) {
+	if (ok && mount(source_path.c_str(), target_path.c_str(), nullptr, MS_BIND, nullptr) != 0) {
 		formatstr(err, "cannot bind-mount %s on %s: %s", mp.c_str(), target.c_str(), strerror(errno));
+		ok = false;
 	}
 	close(source_fd);
 	close(target_fd);
-	if (ok && mount(nullptr, target.c_str(), nullptr,
-			MS_BIND | MS_REMOUNT | MS_NOSUID | MS_NODEV, nullptr) != 0) {
-		formatstr(err, "cannot remount %s nosuid,nodev: %s", target.c_str(), strerror(errno));
+	int mounted_fd = ok ? open_target() : -1;
+	close(target_parent_fd);
+	if (ok && mounted_fd < 0) {
+		formatstr(err, "cannot open %s: %s", target.c_str(), strerror(errno));
 		ok = false;
+	}
+	if (ok) {
+		formatstr(target_path, "/proc/self/fd/%d", mounted_fd);
+		if (mount(nullptr, target_path.c_str(), nullptr, flags, nullptr) != 0) {
+			formatstr(err, "cannot remount %s nosuid,nodev: %s", target.c_str(), strerror(errno));
+			ok = false;
+		}
+	}
+	if (mounted_fd >= 0) {
+		close(mounted_fd);
 	}
 	return ok;
 }
