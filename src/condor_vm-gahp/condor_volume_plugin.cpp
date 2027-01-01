@@ -431,7 +431,11 @@ main(int argc, char *argv[])
 		if (take("plugin-sockets", sockets)) {
 			paths.sockets = sockets;
 		}
-		if ( ! take("slot-dir", slot_dir) || ! CheckVolumePath(slot_dir, err)) {
+		bool have_slot_dir = take("slot-dir", slot_dir);
+		while (slot_dir.size() > 1 && slot_dir.back() == '/') {
+			slot_dir.pop_back();
+		}
+		if ( ! have_slot_dir || ! CheckVolumePath(slot_dir, err)) {
 			return usage("cleanup needs --slot-dir, an absolute directory");
 		}
 		if (uid < 0 || gid < 0) {

@@ -597,7 +597,7 @@ static bool test_record_cleanup() {
 			"--trusted-gid=0", "--timeout=1", "--plugin-sockets=" + top + "/run",
 			"--plugin-specs=" + top + "/nospecs" }).status;
 	};
-	int cleanup_status = cleanup(top);
+	int cleanup_status = cleanup(top + "/");
 	bool none_left = cleanup_status == VOLUME_PLUGIN_OK;
 	std::vector<std::string> reqs = plugin.requests();
 	std::string actual;
