@@ -78,11 +78,12 @@ public:
 	bool Unmount(std::string &errors);
 
 	// Unmounts (logging any error) the volumes still mounted, removes
-	// them, and removes the directories.  A volume that was not unmounted
-	// (see Unmount()) is not removed, and keeps its lock file.  Such
-	// volumes, and those that a plugin did not remove, stay in the record
-	// of the volumes, and the condor_startd tries again when it cleans up
-	// the slot.
+	// them, even if their Unmount failed, and removes the directories.  A
+	// volume that could not be locked out (see Unmount()) is neither
+	// unmounted nor removed, and keeps its lock file.  Such volumes, and
+	// those that a plugin did not remove, stay in the record of the
+	// volumes, and the condor_startd tries again when it cleans up the
+	// slot.
 	void Release();
 
 	bool empty() const { return m_vols.empty(); }
@@ -98,7 +99,7 @@ private:
 		htcondor::PluginVolumeState state{htcondor::PluginVolumeState::Creating};
 		// Needs an Unmount.
 		bool mounted{false};
-		// Not locked out or not unmounted, or not removed.
+		// Not locked out, or not removed.
 		bool left{false};
 		int lock_fd{-1};
 	};

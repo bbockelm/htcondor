@@ -4463,7 +4463,7 @@ If the plugin cannot create or mount the volume, the job goes on hold;
 the plugin's error is in the *condor_starter* log. If the plugin reports
 a failure when the volume is unmounted after the virtual machine stops,
 for example lost writes, the attempt fails: no output is transferred and
-the job runs again. To put such a job on hold after repeated failures,
+the job runs again. HTCondor then removes the volume. To put such a job on hold after repeated failures,
 the Access Point can use a policy such as
 
 .. code-block:: condor-config
@@ -4473,9 +4473,9 @@ the Access Point can use a policy such as
 
 HTCondor removes each volume when the job's attempt ends, including when
 the *condor_starter* fails. It does not remove a volume that a process
-still uses or that the plugin fails to unmount or remove. Such a volume
-leaves its slot broken, with :ad-attr:`SlotBrokenReason` "Could not clean
-up a volume from a plugin". The *condor_startd* tries again to remove the
+HTCondor cannot kill still uses. Such a volume, or one that the plugin
+fails to remove, leaves its slot broken, with :ad-attr:`SlotBrokenReason`
+"Could not clean up a volume from a plugin". The *condor_startd* tries again to remove the
 volume for up to a day, and restores the slot once it is gone. After
 that, the slot stays broken until the administrator removes the volume
 with the plugin and restarts the *condor_startd*, which also tries again

@@ -438,7 +438,6 @@ PluginVolumes::Unmount(std::string &errors)
 			}
 		} else {
 			add_error(*c.v, "the unmount failed; see the starter log");
-			c.v->left = true;
 		}
 	}
 	return errors.empty();
@@ -453,10 +452,10 @@ PluginVolumes::Release()
 	std::string unmount_errors;
 	Unmount(unmount_errors);
 	TemporaryPrivSentry sentry(PRIV_ROOT);
-	// A volume that could not be locked out or unmounted is not removed,
-	// and keeps its lock file; it stays in the record with the volumes
-	// that could not be removed, for the condor_startd to try again.  The
-	// record is rewritten as each volume goes.
+	// A volume that could not be locked out is not removed, and keeps its
+	// lock file; it stays in the record with the volumes that could not be
+	// removed, for the condor_startd to try again.  A volume whose Unmount
+	// failed is removed.  The record is rewritten as each volume goes.
 	for (size_t i = m_vols.size(); i-- > 0;) {
 		Vol &v = m_vols[i];
 		std::string output;
