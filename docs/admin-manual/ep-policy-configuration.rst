@@ -4471,7 +4471,9 @@ the Access Point can use a policy such as
     SYSTEM_PERIODIC_HOLD_NAMES = $(SYSTEM_PERIODIC_HOLD_NAMES) StarterErrors
 
 HTCondor removes each volume when the job's attempt ends, including when
-the *condor_starter* fails. The *condor_startd* advertises
+the *condor_starter* fails. It does not remove a volume that a process
+still uses or that the plugin fails to unmount; the *condor_startd* tries
+again when it cleans up the slot and when it starts. The *condor_startd* advertises
 ``HasVMVolume<NAME>`` for a volume from a plugin only while it finds the
 plugin.
 

@@ -81,6 +81,8 @@ static bool test_launcher_args() {
 			"--", "--shared-dir=/b/staging" }, "1" },
 		{ "plugin mountpoint, relative", { IDS, "--trusted-uid=99", "--trusted-gid=98", "--plugin-mountpoint=v/mnt",
 			"--plugin-dir=staging", "--", "--shared-dir=/b/staging" }, "1" },
+		{ "plugin mountpoint /", { IDS, "--trusted-uid=99", "--trusted-gid=98", "--plugin-mountpoint=/",
+			"--plugin-dir=staging", "--", "--shared-dir=/b/staging" }, "1" },
 		{ "plugin dir ..", { IDS, "--trusted-uid=99", "--trusted-gid=98", "--plugin-mountpoint=/run/v/mnt",
 			"--plugin-dir=..", "--", "--shared-dir=/b/staging" }, "1" },
 		{ "plugin dir a/b", { IDS, "--trusted-uid=99", "--trusted-gid=98", "--plugin-mountpoint=/run/v/mnt",

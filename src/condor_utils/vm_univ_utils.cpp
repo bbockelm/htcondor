@@ -380,6 +380,10 @@ parse_virtiofs_launcher_args(int argc, const char *const argv[],
 			err = "--plugin-mountpoint must be an absolute path";
 			return 1;
 		}
+		if (args.plugin_mountpoint == "/") {
+			err = "--plugin-mountpoint must not be /";
+			return 1;
+		}
 		if (args.plugin_dir == "." || args.plugin_dir == ".." ||
 			args.plugin_dir.find('/') != std::string::npos) {
 			formatstr(err, "--plugin-dir %s is not a plain name", args.plugin_dir.c_str());

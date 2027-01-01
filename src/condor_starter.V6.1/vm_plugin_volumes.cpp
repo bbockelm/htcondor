@@ -117,7 +117,7 @@ VMPluginVolumes::writeRecord(std::string &err)
 {
 	std::vector<htcondor::PluginVolumeRecord> recs;
 	for (const auto &v: m_vols) {
-		recs.push_back({ v.driver, v.name, v.id });
+		recs.push_back({ v.driver, v.name, v.id, v.tag, (unsigned long)get_user_uid(), v.unmounted });
 	}
 	return htcondor::WritePluginVolumeRecord(m_dir_fd, recs, err);
 }
@@ -154,30 +154,30 @@ VMPluginVolumes::Acquire(const std::string &name, const std::string &tag,
 		return false;
 	}
 
-	// Recorded before it exists, so that the startd can remove it if
-	// this starter goes away.
-	m_vols.push_back(vol);
-	Vol &v = m_vols.back();
-	if ( ! writeRecord(err)) {
-		m_vols.pop_back();
-		return false;
-	}
-
 	std::vector<std::pair<std::string, std::string>> plugin_opts = opts.opts;
 	plugin_opts.emplace_back("peer_uid", std::to_string((unsigned long)get_user_uid()));
-	htcondor::VolumePluginClient client(v.socket, CALL_TIMEOUT);
+	htcondor::VolumePluginClient client(vol.socket, CALL_TIMEOUT);
 	dprintf(D_ALWAYS, "Creating volume %s with plugin %s (%s)\n", name.c_str(),
-		v.driver.c_str(), v.socket.c_str());
+		vol.driver.c_str(), vol.socket.c_str());
 	// The plugin's errors go only to this log: they may name its files.
 	std::string plugin_err;
 	if ( ! client.Create(name, plugin_opts, plugin_err)) {
 		dprintf(D_ERROR, "Creating volume %s: %s\n", name.c_str(), plugin_err.c_str());
 		err = "could not create the volume; see the starter log";
-		// The plugin may have created it anyway.
-		v.created = true;
 		return false;
 	}
-	v.created = true;
+
+	// Recorded before it is mounted, so that the startd can remove it if
+	// this starter goes away.
+	m_vols.push_back(vol);
+	Vol &v = m_vols.back();
+	if ( ! writeRecord(err)) {
+		if ( ! client.Remove(name, plugin_err)) {
+			dprintf(D_ERROR, "Removing volume %s: %s\n", name.c_str(), plugin_err.c_str());
+		}
+		m_vols.pop_back();
+		return false;
+	}
 	client.setTimeout(MOUNT_TIMEOUT);
 	v.mounted = true;
 	if ( ! client.Mount(name, v.id, mountpoint, plugin_err)) {
@@ -188,6 +188,10 @@ VMPluginVolumes::Acquire(const std::string &name, const std::string &tag,
 	std::string why;
 	if ( ! htcondor::CheckVolumePath(mountpoint, why)) {
 		formatstr(err, "the plugin's mountpoint: %s", why.c_str());
+		return false;
+	}
+	if (mountpoint == "/") {
+		err = "the plugin's mountpoint is /";
 		return false;
 	}
 	dprintf(D_ALWAYS, "Volume %s is mounted at %s\n", name.c_str(), mountpoint.c_str());
@@ -242,9 +246,11 @@ VMPluginVolumes::Unmount(std::string &errors)
 		// Unmount while it is in use as a failure.  Holding the lock
 		// also keeps a virtiofs launcher from starting on it.
 		std::string err;
-		if (v.lock_fd >= 0 && ! htcondor::LockOutVolumeUsers(v.lock_fd, LOCKOUT_WAIT, err)) {
+		if (v.lock_fd >= 0 && ! htcondor::LockOutVolumeUsers(v.lock_fd, v.tag,
+				(unsigned long)get_user_uid(), LOCKOUT_WAIT, err)) {
 			dprintf(D_ERROR, "Not unmounting volume %s: %s\n", v.name.c_str(), err.c_str());
 			add_error(v, err);
+			v.left = true;
 			continue;
 		}
 		Call c;
@@ -274,9 +280,11 @@ VMPluginVolumes::Unmount(std::string &errors)
 	for (const auto &c: calls) {
 		if (c.ok) {
 			dprintf(D_ALWAYS, "Unmounted volume %s\n", c.v->name.c_str());
+			c.v->unmounted = true;
 		} else {
 			dprintf(D_ERROR, "Unmounting volume %s: %s\n", c.v->name.c_str(), c.err.c_str());
 			add_error(*c.v, c.err);
+			c.v->left = true;
 		}
 	}
 	return errors.empty();
@@ -291,20 +299,23 @@ VMPluginVolumes::Release()
 	std::string unmount_errors;
 	Unmount(unmount_errors);
 	TemporaryPrivSentry sentry(PRIV_ROOT);
-	bool all_removed = true;
+	// A volume that could not be locked out or unmounted is not removed,
+	// and keeps its lock file; it stays in the record with the volumes
+	// that could not be removed, for the condor_startd to try again.
+	std::vector<Vol> left;
 	for (auto it = m_vols.rbegin(); it != m_vols.rend(); ++it) {
 		Vol &v = *it;
 		htcondor::VolumePluginClient client(v.socket, CALL_TIMEOUT);
 		std::string err;
-		if (v.created) {
-			if (client.Remove(v.name, err)) {
-				dprintf(D_ALWAYS, "Removed volume %s\n", v.name.c_str());
-			} else {
-				dprintf(D_ERROR, "Removing volume %s: %s\n", v.name.c_str(), err.c_str());
-				all_removed = false;
-			}
+		if (v.left) {
+			dprintf(D_ALWAYS, "Leaving volume %s\n", v.name.c_str());
+		} else if (client.Remove(v.name, err)) {
+			dprintf(D_ALWAYS, "Removed volume %s\n", v.name.c_str());
+		} else {
+			dprintf(D_ERROR, "Removing volume %s: %s\n", v.name.c_str(), err.c_str());
+			v.left = true;
 		}
-		if (m_dir_fd >= 0) {
+		if (m_dir_fd >= 0 && ! v.left) {
 			unlinkat(m_dir_fd, (v.tag + "/" + v.tag).c_str(), AT_REMOVEDIR);
 			unlinkat(m_dir_fd, v.tag.c_str(), AT_REMOVEDIR);
 			if (v.lock_fd >= 0) {
@@ -315,18 +326,23 @@ VMPluginVolumes::Release()
 			close(v.lock_fd);
 			v.lock_fd = -1;
 		}
+		if (v.left) {
+			left.insert(left.begin(), v);
+		}
 	}
-	m_vols.clear();
+	m_vols = std::move(left);
 	if (m_dir_fd >= 0) {
-		if (all_removed) {
-			unlinkat(m_dir_fd, strrchr(htcondor::VM_PLUGIN_VOLUMES_RECORD, '/') + 1, 0);
+		std::string err;
+		if ( ! writeRecord(err)) {
+			dprintf(D_ERROR, "Updating the record of volumes: %s\n", err.c_str());
 		}
 		close(m_dir_fd);
 		m_dir_fd = -1;
-		if (all_removed) {
+		if (m_vols.empty()) {
 			rmdir(m_dir.c_str());
 		}
 	}
+	m_vols.clear();
 }
 
 #endif

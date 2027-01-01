@@ -41,10 +41,8 @@
 #include "vm_univ_utils.h"
 #include "condor_daemon_client.h"
 #include "mount_volumes.h"
-#include "safe_open.h"
 
 extern class Starter *starter;
-extern const char* JOB_WRAPPER_FAILURE_FILE;
 
 #define NULLSTRING "NULL"
 
@@ -1229,50 +1227,21 @@ VMProc::CheckStatus( int /* timerID */ )
 }
 
 // Fails the attempt because a volume plugin could not unmount a volume
-// (its reply may say that the job's writes did not all reach storage).
-// As with a job wrapper's failure, the starter writes the reason to
-// .job_wrapper_failure, where UserProc::JobReaper() finds it and ends the
-// attempt as a starter error: no output is transferred and the job goes
-// back to the queue.  To put the job on hold instead, call
-// starter->jic->notifyStarterError() with a hold code here.
+// (its reply may say that the job's writes did not all reach storage):
+// the attempt ends as a starter error with the reason, no output is
+// transferred, and the job goes back to the queue.  To put the job on
+// hold instead, call starter->jic->notifyStarterError() with a hold code
+// here.
 static void
 fail_attempt_for_volumes(const std::string &reason)
 {
-	std::string filename;
-	formatstr(filename, "%s%c%s", starter->GetWorkingDir(WD::OUTER),
-		DIR_DELIM_CHAR, JOB_WRAPPER_FAILURE_FILE);
-	std::string msg = "VM volume failed: " + reason;
+	std::string msg = reason;
+	std::replace(msg.begin(), msg.end(), '\n', '|');
 	if (msg.size() > 2000) {
 		msg.resize(2000);
 		msg += "...";
 	}
-	msg += "\n";
-
-	int fd = -1;
-	int open_errno = 0;
-	{
-		// The job's user reads the file.  Restore our priv before an
-		// EXCEPT, which runs the starter's cleanup.
-		TemporaryPrivSentry sentry(PRIV_USER);
-		fd = safe_create_fail_if_exists(filename.c_str(), O_WRONLY, 0644);
-		open_errno = errno;
-	}
-	if (fd < 0) {
-		if (open_errno == EEXIST) {
-			// The attempt fails for that file's reason instead.
-			dprintf(D_ALWAYS, "%s already exists; not adding: %s",
-				filename.c_str(), msg.c_str());
-		} else {
-			// Without the file, the attempt would end as a success.
-			EXCEPT("Cannot create %s (%s); %s", filename.c_str(),
-				strerror(open_errno), msg.c_str());
-		}
-		return;
-	}
-	if (write(fd, msg.data(), msg.size()) != (ssize_t)msg.size()) {
-		dprintf(D_ERROR, "Writing %s: %s\n", filename.c_str(), strerror(errno));
-	}
-	close(fd);
+	EXCEPT("VM volume failed: %s", msg.c_str());
 }
 
 ReapResult
@@ -1285,16 +1254,18 @@ VMProc::JobReaper(int pid, int status)
 	cleanup();
 
 	// The guest is gone, and with it the virtiofsd using its volumes.
-	// Unmount them before OsProc::JobReaper() decides how the attempt
-	// ended, since a plugin's Unmount can report lost writes.
+	// Unmount them before the attempt ends, since a plugin's Unmount can
+	// report lost writes.
 	std::string unmount_errors;
-	if ( ! m_plugin_volumes.Unmount(unmount_errors)) {
-		fail_attempt_for_volumes(unmount_errors);
-	}
+	bool unmounted = m_plugin_volumes.Unmount(unmount_errors);
 	m_plugin_volumes.Release();
 
 	// This will reset num_pids for us, too.
-	return OsProc::JobReaper( pid, status );
+	ReapResult result = OsProc::JobReaper( pid, status );
+	if ( ! unmounted) {
+		fail_attempt_for_volumes(unmount_errors);
+	}
+	return result;
 }
 
 bool

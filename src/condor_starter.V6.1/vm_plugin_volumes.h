@@ -75,9 +75,11 @@ public:
 	bool Unmount(std::string &errors);
 
 	// Unmounts (logging any error) the volumes still mounted, removes
-	// every volume, and removes the directories.  If a plugin cannot be
-	// reached or refuses to remove a volume, the record of the volumes
-	// stays, and the condor_startd tries again when it cleans up the slot.
+	// them, and removes the directories.  A volume that was not unmounted
+	// (see Unmount()) is not removed, and keeps its lock file.  Such
+	// volumes, and those that a plugin did not remove, stay in the record
+	// of the volumes, and the condor_startd tries again when it cleans up
+	// the slot.
 	void Release();
 
 	bool empty() const { return m_vols.empty(); }
@@ -89,8 +91,10 @@ private:
 		std::string name;
 		std::string id;
 		std::string tag;
-		bool created{false};
 		bool mounted{false};
+		bool unmounted{false};
+		// Not locked out or not unmounted, or not removed.
+		bool left{false};
 		int lock_fd{-1};
 	};
 

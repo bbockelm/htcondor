@@ -27,9 +27,120 @@
 #include "docker-api.h"
 #include "volume_plugin.h"
 
-// Seconds for each call to a volume plugin when removing volumes that a
-// starter left; the startd waits for them.
+#include <functional>
+#include <map>
+
+#ifndef WIN32
+// Volumes from plugins that a VM job's starter left are removed by a
+// helper, condor_virtiofs_launcher --cleanup-plugin-volumes, with this
+// many seconds for each call to a plugin, and this many for the whole
+// helper.
 static const int PLUGIN_VOLUME_CLEANUP_TIMEOUT = 20;
+static const int PLUGIN_VOLUME_HELPER_TIMEOUT = 600;
+
+struct PluginVolumeHelper {
+	std::string slot_dir;
+	int timer{-1};
+	std::function<void(bool)> done;
+};
+static std::map<int, PluginVolumeHelper> PluginVolumeHelpers;
+static int PluginVolumeHelperReaper = -1;
+
+static int
+reap_plugin_volume_helper(int pid, int status)
+{
+	auto it = PluginVolumeHelpers.find(pid);
+	if (it == PluginVolumeHelpers.end()) {
+		return 0;
+	}
+	PluginVolumeHelper helper = std::move(it->second);
+	PluginVolumeHelpers.erase(it);
+	if (helper.timer >= 0) {
+		daemonCore->Cancel_Timer(helper.timer);
+	}
+	for (int fd: { 1, 2 }) {
+		std::string *out = daemonCore->Read_Std_Pipe(pid, fd);
+		if (out) {
+			for (const auto &line: StringTokenIterator(*out, "\n")) {
+				dprintf(D_ALWAYS, "Volume cleanup for %s: %s\n", helper.slot_dir.c_str(), line.c_str());
+			}
+		}
+	}
+	bool left = ! WIFEXITED(status) || WEXITSTATUS(status) != 0;
+	if (left) {
+		dprintf(D_ALWAYS, "Volumes from plugins are left below %s (helper exit status %d)\n",
+			helper.slot_dir.c_str(), status);
+	}
+	helper.done(left);
+	return 0;
+}
+
+// If slot_dir has a record of volumes from plugins, starts the helper
+// that removes them and returns true; when the helper exits, done(left)
+// is called, with left true if volumes are left.  Returns false if there
+// is no record.
+static bool
+start_plugin_volume_cleanup(const std::string &slot_dir, std::function<void(bool)> done)
+{
+	if ( ! htcondor::HasPluginVolumeRecord(slot_dir, get_condor_uid(), get_condor_gid())) {
+		return false;
+	}
+	std::string launcher;
+	param(launcher, "VM_VIRTIOFS_LAUNCHER");
+	if (PluginVolumeHelperReaper < 0) {
+		PluginVolumeHelperReaper = daemonCore->Register_Reaper("plugin volume cleanup",
+			[](int pid, int status) { return reap_plugin_volume_helper(pid, status); },
+			"plugin volume cleanup");
+	}
+	ArgList args;
+	args.AppendArg(launcher);
+	args.AppendArg("--cleanup-plugin-volumes=" + slot_dir);
+	args.AppendArg("--trusted-uid=" + std::to_string((unsigned long)get_condor_uid()));
+	args.AppendArg("--trusted-gid=" + std::to_string((unsigned long)get_condor_gid()));
+	args.AppendArg("--timeout=" + std::to_string(PLUGIN_VOLUME_CLEANUP_TIMEOUT));
+	int std_fds[3] = { DC_STD_FD_NOPIPE, DC_STD_FD_PIPE, DC_STD_FD_PIPE };
+	std::string create_err;
+	OptionalCreateProcessArgs cp_args(create_err);
+	cp_args.priv(PRIV_ROOT).reaperID(PluginVolumeHelperReaper).std(std_fds);
+	int pid = launcher.empty() ? FALSE : daemonCore->CreateProcessNew(launcher, args, cp_args);
+	if (pid == FALSE) {
+		dprintf(D_ALWAYS, "Cannot run %s to remove the volumes from plugins below %s: %s\n",
+			launcher.c_str(), slot_dir.c_str(), create_err.c_str());
+		done(true);
+		return true;
+	}
+	dprintf(D_ALWAYS, "Removing the volumes from plugins below %s (helper pid %d)\n", slot_dir.c_str(), pid);
+	PluginVolumeHelper &helper = PluginVolumeHelpers[pid];
+	helper.slot_dir = slot_dir;
+	helper.done = std::move(done);
+	helper.timer = daemonCore->Register_Timer(PLUGIN_VOLUME_HELPER_TIMEOUT,
+		[pid](int) {
+			auto it = PluginVolumeHelpers.find(pid);
+			if (it != PluginVolumeHelpers.end()) {
+				it->second.timer = -1;
+				dprintf(D_ALWAYS, "The helper removing the volumes below %s took too long; killing it\n",
+					it->second.slot_dir.c_str());
+				daemonCore->Send_Signal(pid, SIGKILL);
+			}
+		}, "plugin volume cleanup timeout");
+	return true;
+}
+
+// Removes slot_dir, except the record of volumes from plugins if some are
+// left.
+static void
+remove_slot_dir(const std::string &slot_dir, bool volumes_left)
+{
+	if (volumes_left) {
+		dprintf(D_ALWAYS, "Removing %s, except the record of the volumes from plugins that are left\n",
+			slot_dir.c_str());
+		htcondor::RemoveSlotDirExceptPluginVolumes(slot_dir);
+		return;
+	}
+	Directory dir(slot_dir.c_str(), PRIV_ROOT);
+	dir.Remove_Full_Path(slot_dir.c_str());
+}
+#endif
 
 // helper method to determine whether the given execute directory
 // is root-squashed. this function assumes that the given directory
@@ -281,11 +392,14 @@ cleanup_execute_dirs(const std::string &exec_path)
 		execute_dir.Rewind();
 		while (execute_dir.Next()) {
 			check_recovery_file(execute_dir.GetFullPath(), true);
-			// Volumes from plugins that a VM job's starter left
-			htcondor::CleanupPluginVolumeRecord(execute_dir.GetFullPath(), PLUGIN_VOLUME_CLEANUP_TIMEOUT);
+			// A directory with volumes from plugins that a VM job's
+			// starter left goes once a helper has removed them.
+			std::string path = execute_dir.GetFullPath();
+			if ( ! start_plugin_volume_cleanup(path,
+					[path](bool left) { remove_slot_dir(path, left); })) {
+				execute_dir.Remove_Current_File();
+			}
 		}
-
-		execute_dir.Remove_Entire_Directory();
 #endif
 	}
 }
@@ -356,6 +470,9 @@ retry_cleanup_logical_volume(const std::string& lv_name, int options, int& err) 
 	return success;
 }
 
+static void finish_cleanup_execute_dir(int pid, const char *exec_path, const char *lv_name,
+	bool remove_exec_path, bool lv_encrypted, bool volumes_left);
+
 void
 cleanup_execute_dir(int pid, const char *exec_path, const char * lv_name, bool remove_exec_path, bool abnormal_exit, bool lv_encrypted)
 {
@@ -395,10 +512,32 @@ cleanup_execute_dir(int pid, const char *exec_path, const char * lv_name, bool r
 	check_recovery_file(pid_dir_path, abnormal_exit);
 
 #ifndef WIN32
-	// Volumes from plugins that a VM job's starter left, before the slot
-	// directory, which lists them, goes away.
-	htcondor::CleanupPluginVolumeRecord(pid_dir_path, PLUGIN_VOLUME_CLEANUP_TIMEOUT);
+	// Volumes from plugins that a VM job's starter left: a helper removes
+	// them before the rest of the cleanup, since the slot directory lists
+	// them.
+	std::string exec_dir = exec_path;
+	std::string lv = lv_name ? lv_name : "";
+	bool has_lv = lv_name != nullptr;
+	if (start_plugin_volume_cleanup(pid_dir_path,
+			[=](bool left) {
+				finish_cleanup_execute_dir(pid, exec_dir.c_str(), has_lv ? lv.c_str() : nullptr,
+					remove_exec_path, lv_encrypted, left);
+			})) {
+		return;
+	}
 #endif
+	finish_cleanup_execute_dir(pid, exec_path, lv_name, remove_exec_path, lv_encrypted, false);
+}
+
+// The rest of cleanup_execute_dir(), after any volumes from plugins are
+// removed; volumes_left says whether some are left.
+static void
+finish_cleanup_execute_dir(int pid, const char *exec_path, const char *lv_name, bool remove_exec_path,
+	bool lv_encrypted, [[maybe_unused]] bool volumes_left)
+{
+	std::string	pid_dir, dirbuf;
+	formatstr(pid_dir, "dir_%d", pid );
+	const char * pid_dir_path = dirscat(exec_path, pid_dir.c_str(), dirbuf);
 
 	auto * volman = resmgr->getVolumeManager();
 	if (lv_name && volman && volman->is_enabled()) {
@@ -428,7 +567,13 @@ cleanup_execute_dir(int pid, const char *exec_path, const char * lv_name, bool r
 	// Instantiate a directory object pointing at the execute directory
 	Directory execute_dir( exec_path, PRIV_ROOT );
 
-	if (remove_exec_path) {
+	if (volumes_left && remove_exec_path) {
+		dprintf(D_ALWAYS, "The record of the volumes from plugins that are left below %s "
+			"goes with the execute directory\n", pid_dir_path);
+	}
+	if (volumes_left && ! remove_exec_path) {
+		remove_slot_dir(pid_dir_path, true);
+	} else if (remove_exec_path) {
 		// Remove entire subdirectory; used to remove
 		// an encrypted execute directory
 		execute_dir.Remove_Full_Path(exec_path);

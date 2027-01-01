@@ -4203,17 +4203,25 @@ Starter::removeTempExecuteDir([[maybe_unused]] int& exit_code, const char * move
 		dprintf(D_ALWAYS, "Error: chdir(%s) failed: %s\n", Execute, strerror(errno));
 	}
 
-#if !defined(WIN32)
 	// The volumes a VM job got from plugins, if they were not released
-	// (as after an EXCEPT).
+	// (as after an EXCEPT).  Those left stay in their record, which the
+	// condor_startd reads when it cleans up the slot.
+	bool plugin_volumes_left = false;
+#if !defined(WIN32)
 	const char *slot_dir = GetSlotDir();
-	if (slot_dir && slot_dir[0]) {
-		htcondor::CleanupPluginVolumeRecord(slot_dir, PLUGIN_VOLUME_CLEANUP_TIMEOUT);
+	if (slot_dir && slot_dir[0] && strcmp(slot_dir, GetWorkingDir(WD::OUTER)) != 0) {
+		TemporaryPrivSentry sentry(PRIV_ROOT);
+		plugin_volumes_left = ! htcondor::CleanupPluginVolumeRecord(slot_dir, get_condor_uid(),
+			get_condor_gid(), PLUGIN_VOLUME_CLEANUP_TIMEOUT);
 	}
 #endif
 
 #ifdef LINUX
 	if (m_lv_handle) {
+		if (plugin_volumes_left) {
+			dprintf(D_ALWAYS, "The record of the volumes from plugins that are left goes with "
+				"the logical volume\n");
+		}
 		CondorError err;
 		if ( ! m_lv_handle->CleanupLV(err)) {
 			dprintf(D_ERROR, "Failed to cleanup LV: %s\n", err.getFullText().c_str());
@@ -4243,6 +4251,12 @@ Starter::removeTempExecuteDir([[maybe_unused]] int& exit_code, const char * move
 			if (r != 0) {
 				dprintf(D_ERROR, "Failed to rename %s to %s: %s (errno %d)\n",
 				        execute_dir.GetFullPath(), move_to, strerror(errno), errno);
+				has_failed = true;
+			}
+		} else if (plugin_volumes_left) {
+			dprintf(D_ALWAYS, "Removing %s, except the record of the volumes from plugins that are left\n",
+				execute_dir.GetFullPath());
+			if ( ! htcondor::RemoveSlotDirExceptPluginVolumes(execute_dir.GetFullPath())) {
 				has_failed = true;
 			}
 		} else {
