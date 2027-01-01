@@ -674,6 +674,7 @@ RemoveSlotDirExceptPluginVolumes([[maybe_unused]] const std::string &slot_dir,
 	while (slot_path.size() > 1 && slot_path.back() == '/') {
 		slot_path.pop_back();
 	}
+	TemporaryPrivSentry sentry(PRIV_ROOT);
 	std::string err;
 	int slot_fd = OpenVolumeBaseTrusted(slot_path, trusted_uid, trusted_gid, err);
 	struct stat st;
