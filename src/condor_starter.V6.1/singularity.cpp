@@ -237,7 +237,8 @@ Singularity::setup(ClassAd &machineAd,
 		const std::string &job_iwd,
 		const std::string &execute_dir,
 		Env &job_env,
-		UseLauncher launcher)
+		UseLauncher launcher,
+		const std::vector<std::string> &volumes)
 {
 	ArgList sing_args;
 
@@ -486,6 +487,11 @@ Singularity::setup(ClassAd &machineAd,
 			sing_args.AppendArg("-B");
 			sing_args.AppendArg(next_bind);
 		}
+	}
+
+	for (const auto &dir: volumes) {
+		sing_args.AppendArg("-B");
+		sing_args.AppendArg(dir);
 	}
 
 	// If file xfer is on...

@@ -41,6 +41,7 @@
 #include "stl_string_utils.h"
 #include "mount_volumes.h"
 #include "volume_plugin.h"
+#include "proc_family_direct_cgroup_v2.h"
 
 #include "picojson/picojson.h"
 
@@ -61,6 +62,9 @@ static const size_t MAX_REPLY = 1 << 20;
 
 // How long the processes still serving a volume have to exit once killed.
 static const int LOCKOUT_WAIT = 10;
+// The same for a vanilla universe job's processes: one that waits for a
+// file server may take about 30 seconds.
+static const int CGROUP_WAIT = 45;
 
 // s with each control character replaced by a space.
 static std::string
@@ -286,6 +290,46 @@ plugin_remove(const std::string &sock, const std::string &name, long timeout, st
 	return rc;
 }
 
+// Makes sure that none of the processes of the vanilla universe job that had
+// the volume of rec (kind job) is left: kills what is in the job's cgroup,
+// and waits until it is empty.  Kills only once, and only in the cgroup the
+// record identifies, as later jobs may use a cgroup of the same name.  Sets
+// changed if it changed rec.
+static bool
+stop_job(PluginVolumeRecord &rec, bool &changed, std::string &err)
+{
+	std::string cgroup, id_text;
+	bool killed = false;
+	for (const auto &o: rec.other) {
+		if (o.starts_with("cgroup=")) {
+			cgroup = o.substr(7);
+		} else if (o.starts_with("cgroup_id=")) {
+			id_text = o.substr(10);
+		} else if (o == "killed=1") {
+			killed = true;
+		}
+	}
+	std::string why;
+	if (cgroup.empty() || ! CheckVolumePath("/" + cgroup, why)) {
+		err = "its record names no valid cgroup";
+		return false;
+	}
+	bool has_id = ! id_text.empty() && id_text.size() <= 20 &&
+		id_text.find_first_not_of("0123456789") == std::string::npos;
+	uint64_t id = has_id ? strtoull(id_text.c_str(), nullptr, 10) : 0;
+	bool send_kill = has_id && ! killed;
+	if (ProcFamilyDirectCgroupV2::wait_until_empty(cgroup, send_kill, send_kill ? CGROUP_WAIT : 0,
+			has_id ? &id : nullptr)) {
+		return true;
+	}
+	if (send_kill) {
+		rec.other.push_back("killed=1");
+		changed = true;
+	}
+	formatstr(err, "processes remain in the cgroup %s", cgroup.c_str());
+	return false;
+}
+
 // For each volume in the record below slot_dir: locks out the processes
 // that still serve it, then unmounts and removes it, even if the Unmount
 // fails.  A volume that cannot be locked out is neither unmounted nor
@@ -337,8 +381,17 @@ cleanup(const std::string &slot_dir, uid_t trusted_uid, gid_t trusted_gid, long 
 
 	for (size_t i = 0; i < vols.size(); ++i) {
 		PluginVolumeRecord &rec = vols[i];
-		// Only the processes serving kind vm can be stopped, by the lock.
-		if (rec.kind != "vm") {
+		// The processes serving kind vm are stopped below, by the lock.
+		if (rec.kind == "job") {
+			bool changed = false;
+			if ( ! stop_job(rec, changed, err)) {
+				dprintf(D_ALWAYS, "Leaving volume %s left by a job: %s\n", rec.name.c_str(), err.c_str());
+				if (changed) {
+					save();
+				}
+				continue;
+			}
+		} else if (rec.kind != "vm") {
 			dprintf(D_ALWAYS, "Leaving volume %s: unknown kind %s\n", rec.name.c_str(), rec.kind.c_str());
 			continue;
 		}

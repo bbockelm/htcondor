@@ -47,6 +47,7 @@
 #endif
 #include "classad_oldnew.h"
 #include "singularity.h"
+#include "job_volumes.h"
 #include "find_child_proc.h"
 
 #include <charconv>
@@ -466,7 +467,7 @@ OsProc::StartJob(FamilyInfo* family_info, FilesystemRemap* fs_remap=NULL)
 			if (param_boolean("SINGULARITY_USE_LAUNCHER", false)) {
 				launcher = htcondor::Singularity::USE_LAUNCHER;
 			}
-			sing_result = htcondor::Singularity::setup(*starter->jic->machClassAd(), *JobAd, JobName, args, starter->GetSlotDir(), job_iwd ? job_iwd : "", starter->GetWorkingDir(WD::OUTER), job_env, launcher);
+			sing_result = htcondor::Singularity::setup(*starter->jic->machClassAd(), *JobAd, JobName, args, starter->GetSlotDir(), job_iwd ? job_iwd : "", starter->GetWorkingDir(WD::OUTER), job_env, launcher, starter->GetJobVolumes().Targets());
 		} else {
 			sing_result = htcondor::Singularity::DISABLE;
 		}
@@ -486,6 +487,18 @@ OsProc::StartJob(FamilyInfo* family_info, FilesystemRemap* fs_remap=NULL)
 			if (fs_remap) {
 				dprintf(D_ALWAYS, "Disabling filesystem remapping; singularity will perform these features.\n");
 				fs_remap = NULL;
+			}
+			// Except for volumes from plugins: only root can reach their
+			// mountpoints, and singularity binds them from where the job's
+			// mount namespace has them.
+			if (starter->GetJobVolumes().mounted()) {
+				fs_remap = starter->GetVolumeRemaps();
+				if ( ! fs_remap) {
+					dprintf(D_ALWAYS, "Cannot give the container the job's volumes.\n");
+					job_not_started = true;
+					free(affinity_mask);
+					return 0;
+				}
 			}
 			if (family_info && family_info->want_pid_namespace) {
 				dprintf(D_FULLDEBUG, "PID namespaces cannot be enabled for singularity jobs.\n");

@@ -48,7 +48,9 @@ public:
 			const std::string &job_iwd,
 			const std::string &execute_dir,
 			Env &env,
-			UseLauncher launcher
+			UseLauncher launcher,
+			// Directories to bind at the same path in the container
+			const std::vector<std::string> &volumes = {}
 			);
 
 	// To pass an environment variable FOO from host to container

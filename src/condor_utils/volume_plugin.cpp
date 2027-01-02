@@ -29,6 +29,13 @@
 
 #include "picojson/picojson.h"
 
+#if defined(LINUX)
+#include "filesystem_remap.h"
+#include "proc_family_direct_cgroup_v2.h"
+#include <linux/capability.h>
+#include <sys/prctl.h>
+#endif
+
 #include <chrono>
 #include <map>
 #include <string>
@@ -550,6 +557,29 @@ FindVolumePluginHelper(std::string &path)
 	}
 	path = libexec + "/condor_volume_plugin";
 	return access(path.c_str(), X_OK) == 0;
+}
+
+bool
+JobVolumesSupported(std::string &err)
+{
+#if defined(LINUX)
+	if ( ! can_switch_ids() || prctl(PR_CAPBSET_READ, CAP_SYS_ADMIN) != 1) {
+		err = "HTCondor does not run as root with CAP_SYS_ADMIN";
+	} else if ( ! param_boolean("PER_JOB_NAMESPACES", true)) {
+		err = "PER_JOB_NAMESPACES is false";
+	} else if ( ! param_boolean("STARTER_NESTED_SCRATCH", true)) {
+		err = "STARTER_NESTED_SCRATCH is false";
+	} else if ( ! ProcFamilyDirectCgroupV2::can_create_cgroup_v2()) {
+		err = "there is no writable version 2 cgroup";
+	} else if ( ! FilesystemRemap::VolumeMappingSupported()) {
+		err = "the kernel is older than Linux 5.12";
+	} else {
+		return true;
+	}
+#else
+	err = "only Linux has them";
+#endif
+	return false;
 }
 
 bool

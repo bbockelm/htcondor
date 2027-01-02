@@ -64,6 +64,25 @@ public:
 	int AddMapping(const std::string& source, const std::string& dest);
 
 	/**
+	 * Add a mount of a volume: like AddMapping(), but the mount at dest
+	 * gets nosuid and nodev, and ro if readonly is set, in addition to the
+	 * flags of the mount at source.  Done after all of the mappings of
+	 * AddMapping().  Needs Linux 5.12.
+	 * @returns: 0 on success, -1 if the directories were not mappable.
+	 */
+	int AddVolumeMapping(const std::string& source, const std::string& dest, bool readonly);
+
+	/**
+	 * Forget the volumes added by AddVolumeMapping().
+	 */
+	void ClearVolumeMappings() { m_volume_mappings.clear(); }
+
+	/**
+	 * Whether AddVolumeMapping() can work on this kernel.
+	 */
+	static bool VolumeMappingSupported();
+
+	/**
 	 * Make /dev/shm a private mount
      * this gives each job their own view, and cleans up /dev/shm on exit
      */
@@ -119,7 +138,14 @@ private:
 	 */
 	int FixAutofsMounts();
 
+	struct VolumeMapping {
+		std::string source;
+		std::string dest;
+		bool readonly{false};
+	};
+
 	std::list<pair_strings> m_mappings;
+	std::vector<VolumeMapping> m_volume_mappings;
 	std::list<pair_str_bool> m_mounts_shared;
 	std::list<pair_strings> m_mounts_autofs;
 

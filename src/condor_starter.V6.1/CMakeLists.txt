@@ -29,6 +29,7 @@ io_proxy.cpp
 io_proxy_handler.cpp
 java_detect.cpp
 java_proc.cpp
+job_volumes.cpp
 jic_local_config.cpp
 jic_local.cpp
 jic_local_file.cpp

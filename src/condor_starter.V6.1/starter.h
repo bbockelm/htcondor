@@ -53,6 +53,7 @@ class DataReuseDirectory;
 #endif
 
 class OsProc; // forward ref
+class JobVolumes;
 
 /** The starter class.  Basically, this class does some initialization
 	stuff and manages a set of UserProc instances, each of which 
@@ -279,6 +280,19 @@ public:
 	void ReportProcessTracking(FamilyInfo & fi, UserProc* up);
 	bool GetFsRemaps(OsProc * oproc, FilesystemRemap * & remaps, bool include_pid_namespeace=false);
 
+	// The volumes of a vanilla universe job (see job_volumes.h).
+	JobVolumes & GetJobVolumes() { return *m_job_volumes; }
+	// Mounts them, unless they are mounted, before a process of the job
+	// starts in cgroup.  On failure, sets err, which is fit for a hold reason.
+	bool MountJobVolumes(const char * cgroup, std::string & err);
+	// Kills what is left of the job's processes and unmounts the volumes.  If
+	// that fails, which may mean that the job's writes were lost, this attempt
+	// of the job fails: does not return then.
+	void UnmountJobVolumes();
+	// The mounts that a container runtime started for the job needs, which
+	// are only the volumes, or nullptr.
+	FilesystemRemap * GetVolumeRemaps();
+
 	// Get job working directory disk usage: return bytes used & num dirs + files
 	void include_multilink_files_in_disk_usage(bool v) {
 	    m_skip_multilink_files = ! v;
@@ -456,6 +470,9 @@ protected:
 	std::map<std::string, cstr_pointer> m_cgroup_names;
 	// Holds the filesystem remaps if any. Will hold a nullptr if no remaps are not used.
 	std::unique_ptr<FilesystemRemap> fs_remap;
+	// The same for GetVolumeRemaps().
+	std::unique_ptr<FilesystemRemap> m_volume_remap;
+	std::unique_ptr<JobVolumes> m_job_volumes;
 
 #ifdef WIN32
 	OwnerProfile m_owner_profile;

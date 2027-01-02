@@ -394,6 +394,65 @@ OpenVolumeBaseTrusted(const std::string &base, uid_t trusted_uid,
 }
 #endif
 
+#if !defined(WIN32)
+// path with its symbolic links followed, or path itself if it does not
+// exist.
+static std::string
+ResolvedPath(const std::string &path)
+{
+	char buf[PATH_MAX + 1];
+	return realpath(path.c_str(), buf) ? std::string(buf) : path;
+}
+
+bool
+CheckVolumeTargetDir(const std::string &target, const std::vector<std::string> &avoid,
+	std::vector<std::string> &others, std::string &err)
+{
+	static const char * const system_dirs[] = { "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64",
+		"/proc", "/root", "/run", "/sbin", "/sys", "/usr" };
+
+	if ( ! CheckVolumePath(target, err)) {
+		return false;
+	}
+	std::string real = ResolvedPath(target);
+	if (real == "/") {
+		err = "the target is /";
+		return false;
+	}
+	int fd = OpenVolumeBaseTrusted(target, 0, 0, err);
+	if (fd < 0) {
+		return false;
+	}
+	close(fd);
+	auto overlaps = [&real](const std::string &dir) {
+		std::string ignored, other = ResolvedPath(dir);
+		return CheckVolumePath(other, ignored) &&
+			(VolumePathWithin(real, other) || VolumePathWithin(other, real));
+	};
+	for (const char *dir: system_dirs) {
+		if (overlaps(dir)) {
+			formatstr(err, "the target %s is at, above or below %s", target.c_str(), dir);
+			return false;
+		}
+	}
+	for (const auto &dir: avoid) {
+		if (overlaps(dir)) {
+			formatstr(err, "the target %s is at, above or below %s", target.c_str(), dir.c_str());
+			return false;
+		}
+	}
+	for (const auto &dir: others) {
+		if (overlaps(dir)) {
+			formatstr(err, "the target %s is at, above or below %s, where another volume is",
+				target.c_str(), dir.c_str());
+			return false;
+		}
+	}
+	others.push_back(real);
+	return true;
+}
+#endif
+
 bool
 ValidPluginVolumeName(std::string_view name)
 {

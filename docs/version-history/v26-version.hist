@@ -49,6 +49,13 @@
   itself is not needed.
   :jira:`4182`
 
+- A vanilla universe job, with or without an Apptainer image, can now get
+  volumes from Docker volume plugins, which the new
+  :macro:`VANILLA_VOLUMES`, :macro:`VANILLA_MOUNT_VOLUMES` and
+  :macro:`VANILLA_VOLUME_DIR_xxx` define. If a plugin reports lost writes
+  when the job ends or checkpoints, the job runs again.
+  :jira:`XXXX`
+
 - Set TCP socket option IP_BIND_ADDRESS_NO_PORT to allow for more shadows
   to run without *condor_shared_port* and to avoid problems with TIME_WAIT
   sockets on restart.

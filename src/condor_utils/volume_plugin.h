@@ -48,7 +48,13 @@ std::string JsonQuote(std::string_view s);
 //   uid=<job uid> state=creating|mounted|unmounted
 //
 // kind says what uses the volume and how to stop it: "vm" (a VM
-// universe job's virtiofsd, which holds the volume's lock file).  state
+// universe job's virtiofsd, which holds the volume's lock file) or "job" (a
+// vanilla universe job's processes, which are in its cgroup).  A line of
+// kind job also has cgroup=<name>, from below /sys/fs/cgroup; once the job
+// has started, cgroup_id=<inode number> of that cgroup, as another job's
+// may get the same name; and killed=1 once the cgroup's processes were
+// killed and given time to exit.  Its tag is the volume's <NAME> in the
+// configuration.  state
 // "creating" means the volume may exist but was never mounted, and
 // "mounted" that it may be mounted.  Other keys are kept as they are.
 // Whoever changes a volume's state rewrites the record at once.
@@ -142,6 +148,10 @@ bool ReadPluginVolumeRecord(int dir_fd, std::vector<PluginVolumeRecord> &vols, s
 // Sets path to $(LIBEXEC)/condor_volume_plugin, and returns whether it
 // is executable.  HTCondor calls volume plugins only through it.
 bool FindVolumePluginHelper(std::string &path);
+
+// Whether this machine can give vanilla universe jobs volumes from
+// plugins (see JobVolumes in the starter).  If not, sets err.
+bool JobVolumesSupported(std::string &err);
 
 // The exit statuses of condor_volume_plugin.
 enum VolumePluginHelperStatus {

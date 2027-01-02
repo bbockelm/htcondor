@@ -162,6 +162,80 @@ cgroupIsPopulated(const std::string &cgroup_name) {
 	return populated;
 }
 
+bool
+ProcFamilyDirectCgroupV2::get_cgroup_id(const std::string &cgroup_name, uint64_t &id) {
+	// cgroupfs gives each directory an inode number that it does not reuse
+	stdfs::path dir = cgroup_mount_point() / stdfs::path(cgroup_name);
+	TemporaryPrivSentry sentry(PRIV_ROOT);
+	struct stat st;
+	if (stat(dir.c_str(), &st) != 0) {
+		return false;
+	}
+	id = (uint64_t)st.st_ino;
+	return true;
+}
+
+// Like cgroupIsPopulated(), but tells an empty or missing cgroup (0) and a
+// populated one (1) from one whose state cannot be read (-1).
+static int
+cgroupPopulation(const std::string &cgroup_name) {
+	stdfs::path events = cgroup_mount_point() / stdfs::path(cgroup_name) / stdfs::path("cgroup.events");
+	FILE *f = fopen(events.c_str(), "r");
+	if (!f) {
+		return errno == ENOENT ? 0 : -1;
+	}
+	int population = -1;
+	char key[64];
+	int value = 0;
+	while (fscanf(f, "%63s %d", key, &value) == 2) {
+		if (strcmp(key, "populated") == 0) {
+			population = value != 0 ? 1 : 0;
+			break;
+		}
+	}
+	// Reading the file of a cgroup that was just removed gives ENODEV
+	if (population < 0 && ferror(f) && errno == ENODEV) {
+		population = 0;
+	}
+	fclose(f);
+	return population;
+}
+
+bool
+ProcFamilyDirectCgroupV2::wait_until_empty(const std::string &cgroup_name, bool send_kill, int wait_secs,
+	const uint64_t *id) {
+	TemporaryPrivSentry sentry(PRIV_ROOT);
+	stdfs::path kill_path = cgroup_mount_point() / stdfs::path(cgroup_name) / stdfs::path("cgroup.kill");
+	auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(wait_secs);
+	for (int tries = 0; ; ++tries) {
+		uint64_t now_id = 0;
+		if (id && get_cgroup_id(cgroup_name, now_id) && now_id != *id) {
+			return true;
+		}
+		if (cgroupPopulation(cgroup_name) == 0) {
+			return true;
+		}
+		// Once a second, as a process may have been forked meanwhile
+		if (send_kill && tries % 20 == 0) {
+			int fd = open(kill_path.c_str(), O_WRONLY | O_CLOEXEC);
+			bool killed = fd >= 0 && write(fd, "1", 1) == 1;
+			if (fd >= 0) {
+				close(fd);
+			}
+			if (!killed) {
+				// Kernels before 5.14 have no cgroup.kill
+				for (const auto& dir: getTree(cgroup_name)) {
+					signal_cgroup(dir.string().substr(cgroup_mount_point().string().length() + 1), SIGKILL);
+				}
+			}
+		}
+		if (std::chrono::steady_clock::now() >= deadline) {
+			return false;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+}
+
 static bool killCgroupTree(const std::string &cgroup_name) {
 	TemporaryPrivSentry sentry(PRIV_ROOT);
 
@@ -721,6 +795,11 @@ ProcFamilyDirectCgroupV2::install_bpf_gpu_filter(const std::string &cgroup_name)
 static
 std::string canonicalize_cgroup(const std::string &input_cgroup) {
 	return input_cgroup + ".slice";
+}
+
+std::string
+ProcFamilyDirectCgroupV2::tracked_cgroup_name(const std::string &cgroup_name) {
+	return canonicalize_cgroup(cgroup_name);
 }
 
 void 

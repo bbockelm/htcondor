@@ -1478,6 +1478,41 @@ See (:ref:`admin-manual/ep-policy-configuration:power management`) for more deta
           DOCKER = /usr/bin/docker
 
 
+:macro-def:`VANILLA_VOLUMES`
+    A list of the names of volumes from Docker volume plugins that vanilla
+    universe jobs may have, each defined by
+    :macro:`VANILLA_VOLUME_DIR_xxx`. The *condor_startd* advertises
+    ``HasVanillaVolume<NAME> = True`` for each one while it finds its
+    plugin, if the machine can give jobs volumes. See
+    :ref:`admin-manual/ep-policy-configuration:volumes for vanilla universe jobs`.
+
+:macro-def:`VANILLA_MOUNT_VOLUMES`
+    A list of the volumes, each defined by
+    :macro:`VANILLA_VOLUME_DIR_xxx`, that a vanilla universe job gets. A
+    volume whose :macro:`VANILLA_VOLUME_DIR_xxx_MOUNT_IF` is not ``True``
+    for the job is left out.
+
+:macro-def:`VANILLA_VOLUME_DIR_xxx`
+    Defines the volume named xxx as ``volume:directory[:ro]``: the name the
+    plugin gets for the volume, and the directory where the job sees it.
+    ``ro`` makes it read-only. The value is evaluated as a ClassAd
+    expression in the context of the slot ad, which is the ``SLOT.`` or
+    ``MY.`` name space, and the job ad, which is the ``JOB.`` or
+    ``TARGET.`` name space; if it is not a valid ClassAd expression, it is
+    used as a literal string.
+
+:macro-def:`VANILLA_VOLUME_DIR_xxx_TYPE`
+    Must be ``volume``.
+
+:macro-def:`VANILLA_VOLUME_DIR_xxx_MOUNT_OPTS`
+    The plugin of the volume named xxx and its options, with the syntax of
+    :macro:`VM_VOLUME_DIR_xxx_MOUNT_OPTS`. It is evaluated like
+    :macro:`VANILLA_VOLUME_DIR_xxx`.
+
+:macro-def:`VANILLA_VOLUME_DIR_xxx_MOUNT_IF`
+    A ClassAd expression, evaluated like :macro:`VANILLA_VOLUME_DIR_xxx`.
+    The job gets the volume named xxx only when it evaluates to ``True``.
+
 :macro-def:`DOCKER_VOLUMES`
     A list of directories on the host execute machine that might be volume
     mounted within the container. See the Docker Universe section for

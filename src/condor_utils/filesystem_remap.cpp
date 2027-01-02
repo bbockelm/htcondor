@@ -44,6 +44,24 @@
 #endif  // of ifndef KEYCTL_JOIN_SESSION_KEYRING
 #endif  // of defined(LINUX)
 
+#if defined(LINUX)
+#include <sys/syscall.h>
+
+// As in linux/mount.h, which conflicts with sys/mount.h.
+#if ! defined(SYS_mount_setattr)
+#define SYS_mount_setattr 442
+#endif
+struct condor_mount_attr {
+	uint64_t attr_set;
+	uint64_t attr_clr;
+	uint64_t propagation;
+	uint64_t userns_fd;
+};
+static const uint64_t CONDOR_MOUNT_ATTR_RDONLY = 0x1;
+static const uint64_t CONDOR_MOUNT_ATTR_NOSUID = 0x2;
+static const uint64_t CONDOR_MOUNT_ATTR_NODEV = 0x4;
+#endif
+
 FilesystemRemap::FilesystemRemap() :
 	m_mappings(),
 	m_mounts_shared(),
@@ -72,6 +90,30 @@ int FilesystemRemap::AddMapping(const std::string& source, const std::string& de
 		return -1;
 	}
 	return 0;
+}
+
+int
+FilesystemRemap::AddVolumeMapping(const std::string& source, const std::string& dest, bool readonly) {
+	if ( ! fullpath(source.c_str()) || ! fullpath(dest.c_str())) {
+		dprintf(D_ALWAYS, "Unable to add a volume with relative directories (%s, %s).\n", source.c_str(), dest.c_str());
+		return -1;
+	}
+	if (CheckMapping(dest)) {
+		dprintf(D_ALWAYS, "Failed to convert shared mount to private mapping");
+		return -1;
+	}
+	m_volume_mappings.push_back({ source, dest, readonly });
+	return 0;
+}
+
+bool
+FilesystemRemap::VolumeMappingSupported() {
+#if defined(LINUX)
+	// A size of 0 gives EINVAL where the system call exists.
+	return syscall(SYS_mount_setattr, -1, "", 0, nullptr, 0) != 0 && errno != ENOSYS;
+#else
+	return false;
+#endif
 }
 
 int 
@@ -191,6 +233,23 @@ int FilesystemRemap::PerformMappings() {
 		if ((retval = mount(it->first.c_str(), it->second.c_str(), NULL, MS_BIND, NULL))) {
 			break;
 		}
+	}
+
+	// then the volumes, which the calls for the attributes do not touch
+	// themselves, so that they do not wait for a file server
+	for (const auto &vol: m_volume_mappings) {
+		if (retval) {
+			break;
+		}
+		if ((retval = mount(vol.source.c_str(), vol.dest.c_str(), NULL, MS_BIND, NULL))) {
+			break;
+		}
+		condor_mount_attr attr = {};
+		attr.attr_set = CONDOR_MOUNT_ATTR_NOSUID | CONDOR_MOUNT_ATTR_NODEV;
+		if (vol.readonly) {
+			attr.attr_set |= CONDOR_MOUNT_ATTR_RDONLY;
+		}
+		retval = (int)syscall(SYS_mount_setattr, AT_FDCWD, vol.dest.c_str(), 0, &attr, sizeof(attr));
 	}
 
 	if (!retval) {

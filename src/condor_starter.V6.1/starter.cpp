@@ -64,6 +64,8 @@
 #include <optional>
 #include "guidance.h"
 #include "volume_plugin.h"
+#include "job_volumes.h"
+#include "filesystem_remap.h"
 #include "my_popen.h"
 #ifdef WIN32
 #include <codecvt> // for utf8 to wchar
@@ -114,6 +116,7 @@ Starter::Starter() :
 	m_all_jobs_done(false),
 	m_shutdown_exit_code(STARTER_EXIT_NORMAL)
 {
+	m_job_volumes = std::make_unique<JobVolumes>();
 }
 
 
@@ -3263,11 +3266,55 @@ Starter::Reaper(int pid, int exit_status)
 
 
 bool
+Starter::MountJobVolumes(const char * cgroup, std::string & err)
+{
+	// Volumes may not hide, or be hidden by, the job's own directories
+	std::vector<std::string> avoid = { Execute, "/tmp", "/var/tmp" };
+	std::string mount_under_scratch;
+	param(mount_under_scratch, "MOUNT_UNDER_SCRATCH");
+	classad::Value value;
+	std::string evaluated;
+	if ( ! mount_under_scratch.empty() && jic->jobClassAd()->EvaluateExpr(mount_under_scratch, value) &&
+		value.IsStringValue(evaluated)) {
+		mount_under_scratch = evaluated;
+	}
+	for (const auto & dir: StringTokenIterator(mount_under_scratch)) {
+		avoid.push_back(dir);
+	}
+	return m_job_volumes->Mount(jic->machClassAd(), jic->jobClassAd(), cgroup, avoid, err);
+}
+
+
+void
+Starter::UnmountJobVolumes()
+{
+	if ( ! m_job_volumes->mounted()) {
+		return;
+	}
+	std::string errors;
+	if (m_job_volumes->Unmount(errors)) {
+		return;
+	}
+	std::replace(errors.begin(), errors.end(), '\n', '|');
+	// The attempt ends as a starter error, even in a fast shutdown, as the
+	// job may have exited by itself: no exit is reported, no output or
+	// checkpoint is transferred, and the job goes back to the queue.
+	m_job_volumes->Release();
+	EXCEPT("Job volumes failed: %s", errors.c_str());
+}
+
+
+bool
 Starter::allJobsDone( void )
 {
 	m_all_jobs_done = true;
 	bool bRet=false;
 	dprintf(D_ZKM, "Starter::allJobsDone()\n");
+
+	// This can report that the job's writes were lost, so it comes before
+	// the job's exit is reported and its output is transferred
+	UnmountJobVolumes();
+	m_job_volumes->Release();
 
 		// No more jobs, notify our JobInfoCommunicator.
 	if (jic->allJobsDone()) {

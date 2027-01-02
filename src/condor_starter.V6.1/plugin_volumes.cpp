@@ -25,7 +25,11 @@
 #include "starter.h"
 #include "volume_plugin.h"
 #include "plugin_volumes.h"
+#if defined(LINUX)
+#include "proc_family_direct_cgroup_v2.h"
+#endif
 
+#include <algorithm>
 #include <memory>
 
 extern class Starter *starter;
@@ -35,6 +39,9 @@ static const int MOUNT_TIMEOUT = 120;
 static const int CALL_TIMEOUT = 60;
 // How long the processes still serving a volume have to exit once killed.
 static const int LOCKOUT_WAIT = 10;
+// How long the processes of a vanilla universe job have to exit: one that
+// waits for a file server may take about 30 seconds.
+static const int CGROUP_WAIT = 45;
 // How much longer than its calls condor_volume_plugin may take.
 static const int HELPER_MARGIN = 10;
 
@@ -49,6 +56,18 @@ bool
 PluginVolumes::Acquire(const std::string &, const std::string &,
 	const htcondor::VolumePluginOptions &, std::string &, std::string &,
 	std::string &, std::string &err)
+{
+	err = "volume plugins are not supported on Windows";
+	return false;
+}
+
+void
+PluginVolumes::CgroupStarted()
+{
+}
+
+bool
+PluginVolumes::Remount(std::vector<std::string> &, std::string &err)
 {
 	err = "volume plugins are not supported on Windows";
 	return false;
@@ -261,10 +280,134 @@ bool
 PluginVolumes::writeRecord(std::string &err)
 {
 	std::vector<htcondor::PluginVolumeRecord> recs;
+	std::vector<std::string> other;
+	if ( ! m_cgroup.empty()) {
+		other.push_back("cgroup=" + m_cgroup);
+		if ( ! m_cgroup_id.empty()) {
+			other.push_back("cgroup_id=" + m_cgroup_id);
+		}
+	}
 	for (const auto &v: m_vols) {
-		recs.push_back({ "vm", v.driver, v.name, v.id, v.tag, (unsigned long)get_user_uid(), v.state, {} });
+		recs.push_back({ m_cgroup.empty() ? "vm" : "job", v.driver, v.name, v.id, v.tag,
+			(unsigned long)get_user_uid(), v.state, other });
 	}
 	return htcondor::WritePluginVolumeRecord(m_dir_fd, recs, err);
+}
+
+void
+PluginVolumes::CgroupStarted()
+{
+#if defined(LINUX)
+	if (m_cgroup.empty() || m_vols.empty()) {
+		return;
+	}
+	uint64_t id = 0;
+	m_cgroup_id.clear();
+	if (ProcFamilyDirectCgroupV2::get_cgroup_id(m_cgroup, id)) {
+		m_cgroup_id = std::to_string(id);
+		m_cgroup_lost = false;
+	} else {
+		m_cgroup_lost = true;
+		dprintf(D_ERROR, "Cannot identify the job's cgroup %s: %s\n", m_cgroup.c_str(), strerror(errno));
+	}
+	TemporaryPrivSentry sentry(PRIV_ROOT);
+	std::string err;
+	if ( ! writeRecord(err)) {
+		dprintf(D_ERROR, "Updating the record of volumes: %s\n", err.c_str());
+	}
+#endif
+}
+
+// Records volume v as mounted, asks its plugin to mount it, and checks the
+// mountpoint.
+bool
+PluginVolumes::mountVolume(Vol &v, std::string &mountpoint, std::string &err)
+{
+	const std::string &name = v.name;
+	v.state = htcondor::PluginVolumeState::Mounted;
+	if ( ! writeRecord(err)) {
+		return false;
+	}
+	v.mounted = true;
+	std::string output;
+	if (run_helper(m_dir_fd, m_helper, "mount", "Mounting", name, volume_args(v.socket, name, &v.id),
+			MOUNT_TIMEOUT, output) != 0) {
+		err = "could not mount the volume; see the starter log";
+		return false;
+	}
+	if ( ! output.empty() && output.back() == '\n') {
+		output.pop_back();
+	}
+	mountpoint = output;
+	if (mountpoint.find('\n') != std::string::npos) {
+		dprintf(D_ERROR, "Mounting volume %s: unexpected output from condor_volume_plugin: %s\n",
+			name.c_str(), mountpoint.c_str());
+		err = "could not mount the volume; see the starter log";
+		return false;
+	}
+	std::string why;
+	if ( ! htcondor::CheckVolumePath(mountpoint, why)) {
+		formatstr(err, "the plugin's mountpoint: %s", why.c_str());
+		return false;
+	}
+	if (mountpoint == "/") {
+		err = "the plugin's mountpoint is /";
+		return false;
+	}
+	dprintf(D_ALWAYS, "Volume %s is mounted at %s\n", name.c_str(), mountpoint.c_str());
+	return true;
+}
+
+bool
+PluginVolumes::Remount(std::vector<std::string> &mountpoints, std::string &err)
+{
+	static unsigned serial = 0;
+	mountpoints.clear();
+	TemporaryPrivSentry sentry(PRIV_ROOT);
+	for (auto &v: m_vols) {
+		if (v.mounted || v.left || v.state != htcondor::PluginVolumeState::Unmounted) {
+			formatstr(err, "volume %s was not unmounted", v.name.c_str());
+			return false;
+		}
+		formatstr(v.id, "htcondor-%d-%lld-r%u", (int)getpid(), (long long)time(nullptr), serial++);
+		std::string mountpoint;
+		if ( ! mountVolume(v, mountpoint, err)) {
+			return false;
+		}
+		mountpoints.push_back(mountpoint);
+	}
+	return true;
+}
+
+// Makes sure that no process is left in the job's cgroup, if it has one:
+// kills them, and waits until they are gone.
+bool
+PluginVolumes::emptyCgroup(std::string &err)
+{
+	if (m_cgroup.empty()) {
+		return true;
+	}
+	if (m_cgroup_lost) {
+		err = "cannot tell whether the job's processes exited";
+		return false;
+	}
+#if defined(LINUX)
+	if ( ! ProcFamilyDirectCgroupV2::wait_until_empty(m_cgroup, true, CGROUP_WAIT)) {
+		err = "a process of the job did not exit";
+		return false;
+	}
+#endif
+	return true;
+}
+
+// Makes sure that no process serves volume v: kills those that do, and waits
+// until they are gone.
+bool
+PluginVolumes::lockOut(Vol &v, std::string &err)
+{
+	// Holding the lock also keeps a virtiofs launcher from starting on it.
+	return v.lock_fd < 0 || htcondor::LockOutVolumeUsers(v.lock_fd, v.tag,
+		(unsigned long)get_user_uid(), LOCKOUT_WAIT, err);
 }
 
 bool
@@ -337,36 +480,12 @@ PluginVolumes::Acquire(const std::string &name, const std::string &tag,
 		}
 		return false;
 	}
-	v.state = htcondor::PluginVolumeState::Mounted;
-	if ( ! writeRecord(err)) {
+	if ( ! mountVolume(v, mountpoint, err)) {
 		return false;
 	}
-	v.mounted = true;
-	if (run_helper(m_dir_fd, m_helper, "mount", "Mounting", name, volume_args(v.socket, name, &v.id),
-			MOUNT_TIMEOUT, output) != 0) {
-		err = "could not mount the volume; see the starter log";
-		return false;
+	if ( ! m_cgroup.empty()) {
+		return true;
 	}
-	if ( ! output.empty() && output.back() == '\n') {
-		output.pop_back();
-	}
-	mountpoint = output;
-	if (mountpoint.find('\n') != std::string::npos) {
-		dprintf(D_ERROR, "Mounting volume %s: unexpected output from condor_volume_plugin: %s\n",
-			name.c_str(), mountpoint.c_str());
-		err = "could not mount the volume; see the starter log";
-		return false;
-	}
-	std::string why;
-	if ( ! htcondor::CheckVolumePath(mountpoint, why)) {
-		formatstr(err, "the plugin's mountpoint: %s", why.c_str());
-		return false;
-	}
-	if (mountpoint == "/") {
-		err = "the plugin's mountpoint is /";
-		return false;
-	}
-	dprintf(D_ALWAYS, "Volume %s is mounted at %s\n", name.c_str(), mountpoint.c_str());
 
 	int tag_fd = make_root_dir(m_dir_fd, m_dir, tag, err);
 	if (tag_fd < 0) {
@@ -409,17 +528,18 @@ PluginVolumes::Unmount(std::string &errors)
 		bool started{false};
 	};
 	std::vector<Call> calls;
+	bool any_mounted = std::any_of(m_vols.begin(), m_vols.end(), [](const Vol &v) { return v.mounted; });
+	std::string cgroup_err;
+	bool emptied = ! any_mounted || emptyCgroup(cgroup_err);
 	for (auto &v: m_vols) {
 		if ( ! v.mounted) {
 			continue;
 		}
 		v.mounted = false;
 		// No process may still serve the volume: a plugin may treat an
-		// Unmount while it is in use as a failure.  Holding the lock
-		// also keeps a virtiofs launcher from starting on it.
-		std::string err;
-		if (v.lock_fd >= 0 && ! htcondor::LockOutVolumeUsers(v.lock_fd, v.tag,
-				(unsigned long)get_user_uid(), LOCKOUT_WAIT, err)) {
+		// Unmount while it is in use as a failure.
+		std::string err = cgroup_err;
+		if ( ! emptied || ! lockOut(v, err)) {
 			dprintf(D_ERROR, "Not unmounting volume %s: %s\n", v.name.c_str(), err.c_str());
 			add_error(v, err);
 			v.left = true;

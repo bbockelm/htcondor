@@ -384,6 +384,18 @@ default=$(LIBEXEC)/condor_virtiofs_launcher
 type=path
 tags=vm-gahp
 
+[VANILLA_VOLUMES]
+default=
+type=string
+tags=startd
+description=The volumes from plugins that vanilla universe jobs can have, which the startd advertises
+
+[VANILLA_MOUNT_VOLUMES]
+default=
+type=string
+tags=starter
+description=The volumes that vanilla universe jobs get
+
 [VM_VOLUMES]
 default=
 type=string

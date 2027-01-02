@@ -34,6 +34,7 @@
 #include "env.h"
 #include "subsystem_info.h"
 #include "singularity.h"
+#include "job_volumes.h"
 #include "has_sysadmin_cap.h"
 #include "starter_util.h"
 #include "proc_family_direct_cgroup_v2.h"
@@ -272,6 +273,20 @@ VanillaProc::StartJob()
 		fi.login ? fi.login : (fi.cgroup ? fi.cgroup : "")
 	);
 
+	// Volumes from plugins belong to the job, not to what runs beside it
+	// (ssh-to-job), which finds them mounted
+	int universe = CONDOR_UNIVERSE_VANILLA;
+	JobAd->LookupInteger(ATTR_JOB_UNIVERSE, universe);
+	bool uses_volumes = universe == CONDOR_UNIVERSE_VANILLA && ! ThisProcRunsAlongsideMainProc();
+	std::string volume_error;
+	if (uses_volumes && ! starter->MountJobVolumes(fi.cgroup, volume_error)) {
+		dprintf(D_ALWAYS, "%s\n", volume_error.c_str());
+		starter->GetJobVolumes().Release();
+		starter->jic->notifyStarterError(volume_error.c_str(), true,
+			CONDOR_HOLD_CODE::FailedToCreateProcess, 0);
+		return FALSE;
+	}
+
 	// Increase the OOM score of this process; the child will inherit it.
 	// This way, the job will be heavily preferred to be killed over a normal process.
 	// OOM score is currently exponential - a score of 4 is a factor-16 increase in
@@ -297,6 +312,13 @@ VanillaProc::StartJob()
 	// Now that the job is started, decrease the likelihood that the starter
 	// is killed instead of the job itself.
 	setupOOMScore(0,0);
+
+	if (retval && starter->GetJobVolumes().mounted()) {
+		// An ssh-to-job session may be the first process of a new cgroup, too
+		starter->GetJobVolumes().ProcessStarted();
+	} else if (uses_volumes) {
+		starter->GetJobVolumes().Release();
+	}
 
 	if (retval) {
 		m_statistics.Reconfig();
@@ -594,6 +616,20 @@ bool Starter::GetFsRemaps(OsProc * up, FilesystemRemap * & remaps, bool include_
 {
 	remaps = nullptr;
 
+	// The job's volumes are mounted anew when it restarts from a checkpoint
+	auto add_volumes = [this]() {
+		if (fs_remap) {
+			fs_remap->ClearVolumeMappings();
+		}
+		if ( ! m_job_volumes->mounted()) {
+			return true;
+		}
+		if (!fs_remap) {
+			fs_remap.reset(new FilesystemRemap());
+		}
+		return m_job_volumes->AddTo(*fs_remap);
+	};
+
 #ifdef LINUX
 	ClassAd* JobAd = jic->jobClassAd();
 	ClassAd * mad = jic->machClassAd();
@@ -685,6 +721,9 @@ bool Starter::GetFsRemaps(OsProc * up, FilesystemRemap * & remaps, bool include_
 	// TODO: fix the pid namespace code so that it does not mutate the cmd and args of the job ad.
 	VanillaProc * vanilla = dynamic_cast<VanillaProc*>(up);
 	if ( ! vanilla || ! include_pid_namespace) {
+		if ( ! add_volumes()) {
+			return FALSE;
+		}
 		remaps = fs_remap.get();
 		return TRUE;
 	}
@@ -775,8 +814,23 @@ bool Starter::GetFsRemaps(OsProc * up, FilesystemRemap * & remaps, bool include_
 
 #endif
 
+	if ( ! add_volumes()) {
+		return FALSE;
+	}
 	remaps = fs_remap.get();
 	return TRUE;
+}
+
+FilesystemRemap * Starter::GetVolumeRemaps()
+{
+	m_volume_remap.reset();
+	if (m_job_volumes->mounted()) {
+		m_volume_remap.reset(new FilesystemRemap());
+		if ( ! m_job_volumes->AddTo(*m_volume_remap)) {
+			m_volume_remap.reset();
+		}
+	}
+	return m_volume_remap.get();
 }
 
 
@@ -1004,6 +1058,12 @@ bool VanillaProc::restartCheckpointedJob() {
 	}
 	m_checkpoint_usage += last_usage;
 
+	// A checkpoint must not say that writes are done which a volume lost, so
+	// this fails the attempt, and the job restarts from the previous
+	// checkpoint, if an unmount fails.  It ends any ssh-to-job session.
+	bool had_volumes = starter->GetJobVolumes().mounted();
+	starter->UnmountJobVolumes();
+
 	static int checkpointNumber = -1;
 	if( checkpointNumber == -1 ) {
 		JobAd->LookupInteger( ATTR_JOB_CHECKPOINT_NUMBER, checkpointNumber );
@@ -1078,6 +1138,11 @@ bool VanillaProc::restartCheckpointedJob() {
 	// before we restart the job, that would mean that checkpointing
 	// would behave differently during ssh-to-job, which seems bad.
 	// killFamilyIfWarranted();
+
+	std::string volume_error;
+	if (had_volumes && ! starter->MountJobVolumes(nullptr, volume_error)) {
+		EXCEPT("%s", volume_error.c_str());
+	}
 
 	m_proc_exited = false;
 	StartJob();

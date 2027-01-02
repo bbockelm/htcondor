@@ -4193,6 +4193,82 @@ debugging information, they can change the value of the EP config
 parameter :macro:`SINGULARITY_VERBOSITY` and set it to -d or -v to increase
 the debugging level.
 
+Volumes for Vanilla Universe Jobs
+'''''''''''''''''''''''''''''''''
+
+:index:`volume plugin<single: volume plugin; vanilla universe>`
+
+A vanilla universe job, with or without an Apptainer container image, can
+get volumes from Docker volume plugins, for example from one that mounts
+a network file system for each job. Docker itself need not be installed.
+The plugin must be installed where Docker would find it, listen on a Unix
+socket, and mount the volume on the Execution Point.
+
+For example, with a plugin named ``example``:
+
+.. code-block:: condor-config
+
+    VANILLA_VOLUMES = PROJECT
+    VANILLA_MOUNT_VOLUMES = PROJECT
+    VANILLA_VOLUME_DIR_PROJECT = strcat("project_", splitSlotName(MY.Name)[0], "_", TARGET.ClusterId, "_", TARGET.ProcId, "_", time(), ":/project")
+    VANILLA_VOLUME_DIR_PROJECT_TYPE = volume
+    VANILLA_VOLUME_DIR_PROJECT_MOUNT_OPTS = "volume-driver=example,volume-opt=share=project"
+    VANILLA_VOLUME_DIR_PROJECT_MOUNT_IF = TARGET.WantProject =?= true
+
+A job that sets ``+WantProject = true`` then has the volume at
+``/project``. Only the job's own processes see it there.
+
+- Give each attempt of a job a volume name of its own, as ``time()``
+  does above.
+- The directory must exist on the Execution Point, and only root may be
+  able to change it or any directory above it. It may not be at, above or
+  below a system directory such as ``/usr``, :macro:`EXECUTE`, ``/tmp``,
+  ``/var/tmp``, a directory in :macro:`MOUNT_UNDER_SCRATCH`, or another
+  volume's directory.
+- Build the options only from attributes that users cannot set.
+- HTCondor passes the plugin the job's uid as the option ``peer_uid``.
+  Do not set it yourself.
+- Set-user-id programs and device files do not work in a volume.
+
+The Execution Point needs:
+
+- HTCondor running as root;
+- Linux 5.12 or later, with version 2 cgroups;
+- :macro:`PER_JOB_NAMESPACES` and :macro:`STARTER_NESTED_SCRATCH` set to
+  ``True`` (the defaults);
+- an :macro:`EXECUTE` directory that only root and the HTCondor user can
+  write;
+- shared mount propagation, the default with systemd, for the file system
+  that holds the plugin's mount points.
+
+The *condor_startd* advertises ``HasVanillaVolume<NAME>`` for each volume
+in :macro:`VANILLA_VOLUMES` while it finds the plugin.
+
+If a volume is refused, or the plugin cannot create or mount it, the job
+goes on hold; the plugin's error is in the *condor_starter* log.
+
+When the job exits, HTCondor kills the processes it left behind, and then
+unmounts its volumes before it transfers output. If the plugin reports a
+failure, for example lost writes, no output is transferred and the job
+runs again. ``SYSTEM_PERIODIC_HOLD`` can put such a job on hold after
+repeated failures, as shown in
+:ref:`admin-manual/ep-policy-configuration:volumes from docker volume plugins`.
+
+For a self-checkpointing job, HTCondor also unmounts the volumes before it
+transfers each checkpoint, and mounts them again before the job
+continues. This kills the processes the job left behind and ends its
+:tool:`condor_ssh_to_job` sessions. If the plugin reports a failure, that
+checkpoint is not transferred, and the job runs again from the previous
+one. The same happens if a volume cannot be mounted again, except that the
+new checkpoint is kept.
+
+The scripts that ``+PreCmd`` and ``+PostCmd`` name do not see
+the volumes. Jobs in the other universes do not get them.
+
+A volume that HTCondor cannot remove leaves its slot broken, as described
+in
+:ref:`admin-manual/ep-policy-configuration:volumes from docker volume plugins`.
+
 The VM Universe
 '''''''''''''''
 

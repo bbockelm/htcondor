@@ -26,7 +26,7 @@
 //     <PREFIX>_VOLUME_DIR_<NAME>_MOUNT_IF = <expression>
 //     <PREFIX>_VOLUME_DIR_<NAME>_BASE     = <directory>
 //
-// for PREFIX DOCKER or VM.  The value knobs are evaluated as ClassAd
+// for PREFIX DOCKER, VM or VANILLA.  The value knobs are evaluated as ClassAd
 // expressions against the slot ad (MY) and the job ad (TARGET), falling
 // back to the literal value when they are not a valid expression.
 
@@ -107,6 +107,17 @@ int OpenVolumeDirBelow(int base_fd, const std::string &base,
 // working directory.
 int OpenVolumeBaseTrusted(const std::string &base, uid_t trusted_uid,
 	gid_t trusted_gid, std::string &err);
+#endif
+
+#if !defined(WIN32)
+// Checks that target can be where a job's mount namespace has a volume: an
+// existing directory that only root can replace, and not /, nor at, above
+// or below a system directory (such as /usr), a directory in avoid, or the
+// target of another volume, in others.  Adds it to others.  Paths are
+// compared after following symbolic links.  On failure, sets err.  Runs as
+// root.
+bool CheckVolumeTargetDir(const std::string &target, const std::vector<std::string> &avoid,
+	std::vector<std::string> &others, std::string &err);
 #endif
 
 // A volume resolved from the <prefix>_VOLUME_DIR_<name> knobs.

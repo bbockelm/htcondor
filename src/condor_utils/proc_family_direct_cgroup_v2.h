@@ -122,6 +122,23 @@ public:
 	// This is suitable for putting into the FamilyInfo.cgroup
 	static std::string make_full_cgroup_name(const std::string &cgroup_name);
 
+	// The cgroup that holds the processes of a job whose FamilyInfo.cgroup
+	// is cgroup_name, for the functions below.
+	static std::string tracked_cgroup_name(const std::string &cgroup_name);
+
+	// Identifies the cgroup that now has this name: a cgroup made later
+	// with the same name has another id.  Returns false, with errno set, if
+	// there is none (ENOENT) or it cannot be read.
+	static bool get_cgroup_id(const std::string &cgroup_name, uint64_t &id);
+
+	// Waits up to wait_secs until no process is left in the cgroup or any
+	// below it, sending SIGKILL to all of them until then if send_kill
+	// is set.
+	// With an id, a cgroup with another id counts as gone.  Returns false
+	// if processes remain, or that cannot be determined.
+	static bool wait_until_empty(const std::string &cgroup_name, bool send_kill, int wait_secs,
+		const uint64_t *id = nullptr);
+
 	// Can we enforce memory limits with cgroups?
 	virtual bool cgroup_enforceable() const { return true;}
 private:

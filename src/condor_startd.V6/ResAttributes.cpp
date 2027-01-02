@@ -35,6 +35,8 @@
 #endif
 
 #include "docker-api.h"
+#include "mount_volumes.h"
+#include "volume_plugin.h"
 
 MachAttributes::MachAttributes()
    : m_user_settings_init(false)
@@ -1590,6 +1592,30 @@ MachAttributes::publish_static(ClassAd* cp, const CpuAttributes * childAttrs)
 		}
 		free(dockerVolumes);
 	}
+
+#if defined(LINUX)
+	// Advertise the volumes of vanilla universe jobs, while their plugins are there
+	std::string vanilla_volumes, volumes_err;
+	param(vanilla_volumes, "VANILLA_VOLUMES");
+	if ( ! vanilla_volumes.empty() && ! htcondor::JobVolumesSupported(volumes_err)) {
+		dprintf(D_FULLDEBUG, "Not advertising VANILLA_VOLUMES: %s\n", volumes_err.c_str());
+		vanilla_volumes.clear();
+	}
+	for (const auto& volume: StringTokenIterator(vanilla_volumes)) {
+		std::string driver, sock, helper;
+		TemporaryPrivSentry sentry(PRIV_ROOT);
+		if ( ! htcondor::VolumePluginDriverName("VANILLA", volume, cp, driver)) {
+			volumes_err = "it does not name one plugin";
+		} else if (htcondor::FindVolumePlugin(driver, sock, volumes_err)) {
+			if (htcondor::FindVolumePluginHelper(helper)) {
+				cp->Assign("HasVanillaVolume" + volume, true);
+				continue;
+			}
+			formatstr(volumes_err, "%s is not executable", helper.c_str());
+		}
+		dprintf(D_FULLDEBUG, "Not advertising VANILLA_VOLUMES %s: %s\n", volume.c_str(), volumes_err.c_str());
+	}
+#endif
 
 	char *dockerNetworks = param("DOCKER_NETWORKS");
 	if (dockerNetworks) {
